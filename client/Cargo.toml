@@ -1,0 +1,32 @@
+[package]
+name = "laravel-game-server-client"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.99"
+description = "The match server's side of laravel-game-server: register with a fleet key, send heartbeats, get matches, verify players' join tokens locally, and report results, from a tokio or Bevy server, with a fake for tests. No Laravel dependency."
+license = "MIT"
+readme = "README.md"
+repository = "https://github.com/riseno/laravel-game-server"
+homepage = "https://packages.atomesh.io/packages/laravel-game-server-client"
+keywords = ["gamedev", "game-server", "multiplayer", "laravel", "dedicated-server"]
+categories = ["game-development", "network-programming", "web-programming::http-client"]
+# Pass 1: no release until the owner approves one.
+publish = false
+
+[dependencies]
+# A join token's payload and signature.
+base64 = "0.23"
+hmac = "0.13"
+# The app's API over HTTPS. rustls with ring, as laravel-rust's own client: no C toolchain needed.
+reqwest = { version = "0.13", default-features = false, features = ["json", "rustls-no-provider"] }
+rustls = { version = "0.23", default-features = false, features = ["ring", "std"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+sha2 = "0.11"
+thiserror = "2"
+# Heartbeats run on a task of their own.
+tokio = { version = "1", features = ["rt", "sync", "time"] }
+tracing = "0.1"
+
+[dev-dependencies]
+tokio = { version = "1", features = ["macros", "rt-multi-thread"] }

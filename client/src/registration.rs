@@ -1,0 +1,101 @@
+//! What a match server tells the app when it registers.
+
+use std::collections::BTreeMap;
+
+/// A server's registration: the app's API, the fleet key, and where players connect. `address`
+/// and one port at least are required; the capacity is 1 unless it's set.
+///
+/// ```
+/// use laravel_game_server_client::Registration;
+///
+/// let registration = Registration::new("https://app.example.com/game", "01K7XRWX0E4CMFRGZ8F5T0XFJN|the fleet key")
+///     .address("203.0.113.7")
+///     .port("game", 7777)
+///     .label("version", "1.4.2");
+/// ```
+#[derive(Clone)]
+#[must_use]
+pub struct Registration {
+    pub(crate) api_url: String,
+    #[expect(dead_code, reason = "step 4 sends it")]
+    pub(crate) fleet_key: String,
+    pub(crate) address: Option<String>,
+    pub(crate) ports: BTreeMap<String, u16>,
+    pub(crate) labels: BTreeMap<String, String>,
+    pub(crate) capacity: u32,
+}
+
+impl Registration {
+    /// A registration with the app's API at `api_url`, its URL and `GAME_SERVER_PATH`, such as
+    /// `https://app.example.com/game`, and a key of the server's fleet, from
+    /// `laravel game-server:fleet-key`.
+    pub fn new(api_url: impl Into<String>, fleet_key: impl Into<String>) -> Self {
+        Self {
+            api_url: api_url.into(),
+            fleet_key: fleet_key.into(),
+            address: None,
+            ports: BTreeMap::new(),
+            labels: BTreeMap::new(),
+            capacity: 1,
+        }
+    }
+
+    /// Where players connect: a host name or an IP address. Required.
+    ///
+    /// ```
+    /// # let registration = laravel_game_server_client::Registration::new("https://app.example.com/game", "key");
+    /// let registration = registration.address("203.0.113.7");
+    /// ```
+    pub fn address(mut self, address: impl Into<String>) -> Self {
+        self.address = Some(address.into());
+        self
+    }
+
+    /// A port players or tools connect to, by name, such as `game`: one at least.
+    ///
+    /// ```
+    /// # let registration = laravel_game_server_client::Registration::new("https://app.example.com/game", "key");
+    /// let registration = registration.port("game", 7777).port("voice", 7778);
+    /// ```
+    pub fn port(mut self, name: impl Into<String>, port: u16) -> Self {
+        self.ports.insert(name.into(), port);
+        self
+    }
+
+    /// One of the server's own labels, such as its version: an allocation that asks for it gets
+    /// only servers that have it. A key its fleet sets is refused.
+    ///
+    /// ```
+    /// # let registration = laravel_game_server_client::Registration::new("https://app.example.com/game", "key");
+    /// let registration = registration.label("version", "1.4.2").label("map", "dust");
+    /// ```
+    pub fn label(mut self, key: impl Into<String>, value: impl Into<String>) -> Self {
+        self.labels.insert(key.into(), value.into());
+        self
+    }
+
+    /// How many matches the server runs at once: 1 to 100, 1 unless it's set.
+    ///
+    /// ```
+    /// # let registration = laravel_game_server_client::Registration::new("https://app.example.com/game", "key");
+    /// let registration = registration.capacity(4);
+    /// ```
+    pub const fn capacity(mut self, capacity: u32) -> Self {
+        self.capacity = capacity;
+        self
+    }
+}
+
+impl std::fmt::Debug for Registration {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("Registration")
+            .field("api_url", &self.api_url)
+            .field("fleet_key", &"[hidden]")
+            .field("address", &self.address)
+            .field("ports", &self.ports)
+            .field("labels", &self.labels)
+            .field("capacity", &self.capacity)
+            .finish()
+    }
+}
