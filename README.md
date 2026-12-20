@@ -26,8 +26,8 @@ providers.add(                                                  // src/app.rs; t
 # });
 // laravel game-server:fleet-key eu-ranked    -> a key for the fleet's match servers, shown once
 
-let allocation = GameServers::allocate(AllocationRequest::new("eu").players(&players)).await?;
-// allocation.address, allocation.ports["game"], allocation.join_tokens["7"]: one token per player
+let allocation = GameServers::allocate("eu").players(&players).await?;
+let seat = allocation.seat(7);         // for player 7: the address, the ports and their own join token
 # Ok(()) }
 
 #[listener]                                                     // once the match server reports
@@ -60,7 +60,12 @@ reports the result. Every type, route, error, setting and table is in the
 [dependencies]
 laravel-game-server = "0.1"
 # fleets, servers and matches per laravel-organization organization: features = ["organization"]
+laravel-rust = { version = "=0.3.0", .. }    # the crate is on Laravel Rust 0.3
 ```
+
+The crate is built on Laravel Rust 0.3.0. `laravel new` scaffolds a newer one, so pin the app's
+`laravel-rust` to `=0.3.0` (keep its features): with two versions in one build, the second's
+database crate has no driver and fails to compile.
 
 ```rust,no_run
 # use laravel::Application;
@@ -92,8 +97,10 @@ takes them out. Boot refuses a fleet that can't work, with an error that names w
 
 ```text
 laravel game-server:fleet-key eu-ranked                          # prints the key once, and its id
+laravel game-server:fleet-key eu-ranked --list                   # its keys: used, revoked, live servers
 laravel game-server:fleet-key eu-ranked --revoke 01K7X..         # no more servers; its own drain
 laravel game-server:fleet-key eu-ranked --revoke 01K7X.. --now   # and its servers shut down now
+laravel game-server:fleet-key eu-ranked --json                   # {"id", "fleet", "key"} for a script
 ```
 
 ```rust,no_run
@@ -110,7 +117,10 @@ have several keys at once: issue the new one, move the servers to it, revoke the
 A revoked key registers no more servers, and the servers it registered drain: one with a match is
 `draining`, which takes no new match, still reports the matches it has, and shuts down when the
 last one ends; one with no match shuts down now. `--now` (`.revoke().now()`) shuts them all down
-at once and abandons their matches. The command prints how many servers it drained or stopped.
+at once and abandons their matches. The command prints how many servers it drained or stopped;
+revoking a key again says when it was revoked, and `--now` then stops the ones still draining.
+`--json` prints the new key, the list or what a revoke did as JSON on stdout, for a deploy script.
+With the `organization` feature, `--organization` names the organization by its slug or its id.
 
 ## Register a match server
 
@@ -148,17 +158,28 @@ POST /game/servers/{id}/ready          Authorization: Bearer <server token>
 ```rust,no_run
 # use laravel_game_server::prelude::*;
 # async fn example(red: Vec<u64>, blue: Vec<u64>) -> laravel::Result<()> {
-let request = AllocationRequest::new("eu")                // a fleet's region
+let allocation = GameServers::allocate("eu")              // a fleet's region
     .label("mode", "ranked")                              // only servers with every label asked for
     .allocation_key("ticket-81")                          // a retry gets the same match
     .team("red", &red)
     .team("blue", &blue)                                  // a team's players play in the match
-    .session(serde_json::json!({ "map": "dust" }));       // the server gets it with the match
-let allocation = GameServers::allocate(request).await?;
-for (player, token) in &allocation.join_tokens {
-    // send `player` allocation.address, allocation.ports["game"] and `token`: its own, never the map
+    .session(serde_json::json!({ "map": "dust" }))        // the server gets it with the match
+    .await?;
+for player in red.iter().chain(&blue) {
+    let seat = allocation.seat(player);                   // Some(Seat { address, ports, token, .. })
+    // send `player` their seat: their own token, never the others'
 }
 # Ok(()) }
+```
+
+```rust,no_run
+# use laravel::prelude::*;
+# use laravel_game_server::prelude::*;
+# async fn example(match_id: laravel::str::Ulid, user_id: u64) -> laravel::Result<Json<Seat>> {
+// A player who lost their connection, or whose token expired, while the match goes on:
+let game_match = GameMatch::find_or_fail(match_id).await?;
+Ok(Json(game_match.seat(user_id).await?))                // a join token signed now
+# }
 ```
 
 - It takes a live server of the region (and of `.fleet(..)`, a fleet of that region) with every
@@ -166,8 +187,9 @@ for (player, token) in &allocation.join_tokens {
   oldest, as Agones' Packed. One transaction writes the match, locks the server's row
   (`FOR UPDATE SKIP LOCKED`) and claims the slot with one conditional `UPDATE`, so a slot goes to
   one match on any number of app servers. The server gets the match on its next heartbeat.
-- **`NoServerReady`** (`503`) when no server can take it, and nothing is written: try again in a
-  moment.
+- **`NoServerReady`** (`503`, `Retry-After: 1`) when no server can take it, and nothing is
+  written: try again in a moment. It's an expected answer, so a handler returns it with `?` and it
+  isn't logged as an error or sent to the reporters (an error tracker).
 - **The allocation key** is unique in the organization. A retry with the same players, in any
   order, while its match is allocated gets that match, with fresh join tokens; other players, or a
   match that ended, get `AllocationKeyUsed` (`409`). Two allocations at once with one key make one
@@ -176,10 +198,18 @@ for (player, token) in &allocation.join_tokens {
   no space at either end (Laravel trims a result's strings), 1 to 1,000 a match. A player
   given twice plays once, in the order first given. A player on two teams, two teams of one name,
   or a session over 16 KB of JSON is `Invalid` (`422`), and so is a fleet of another region.
-- **Join tokens** are signed with the server's own secret and good for
-  `GAME_SERVER_JOIN_TOKEN_TTL_SECONDS` (`allocation.join_tokens_expire_at`), by the app server's
-  clock against the match server's: keep both on NTP. They're each player's bearer credential:
-  `Allocation`'s `Debug` hides them.
+- **Seats and join tokens**: `allocation.seat(player)` is a player's `Seat` (the match, the
+  address, the ports, their join token and its expiry), `Serialize`, so a handler answers
+  `Json(allocation.seat(user.id).or_abort(404)?)`. A join token is signed with the server's own
+  secret and good for `GAME_SERVER_JOIN_TOKEN_TTL_SECONDS`, by the app server's clock against the
+  match server's: keep both on NTP. It's the player's bearer credential: `Allocation`'s
+  `Serialize` leaves the tokens out and its `Debug` hides them, as `Seat`'s does.
+- **A player who reconnects** gets `game_match.seat(player).await?`: a token signed now, while the
+  match is `allocated` (`MatchEnded` once it isn't). The match's id is `allocation.match_id`; ids
+  are `laravel::str::Ulid` (`id.parse::<laravel::str::Ulid>()?` from a request's string).
+- `game_matches.allocated_at` is when its allocation began (the app server's clock at the start of
+  its transaction), not when the slot was claimed, so two matches on one slot can overlap by a few
+  milliseconds by their timestamps.
 
 ## Heartbeats, results and the sweeper
 
@@ -242,7 +272,7 @@ pub async fn requeue(event: Event<MatchAbandoned>) -> laravel::Result<()> {
 ```rust,no_run
 # use laravel_game_server::prelude::*;
 # async fn example(players: Vec<u64>) -> laravel::Result<()> {
-match GameServers::allocate(AllocationRequest::new("eu").players(&players)).await {
+match GameServers::allocate("eu").players(&players).await {
     Ok(allocation) => { /* send each player the address and their own join token */ }
     Err(error) if error.is_no_server_ready() => { /* try again in a moment */ }
     Err(error) => return Err(error),
@@ -252,33 +282,51 @@ match GameServers::allocate(AllocationRequest::new("eu").players(&players)).awai
 
 Each refusal is an `Error` with a check on `laravel::Error` (`is_unknown_fleet_key()`, ..), a plain
 `message()`, and a `code()`. A JSON client gets `{"message", "error", ..fields}`, never a key, a
-token or a secret. The reference lists them all.
+token or a secret. The reference lists them all. A handler may return any of them with `?`: they
+answer their status, and only `Config` (a `500`) is reported; `NoServerReady`'s `503` isn't.
 
 ## Test your app
 
 ```rust,no_run
+# use laravel::testing::prelude::*;
 # use laravel::time::ToSpan;
 # use laravel_game_server::prelude::*;
 # use laravel_game_server::testing;
-# async fn example(app: laravel::Application) -> laravel::Result<()> {
+use laravel_game_server_client::JoinToken;                   // by path: see below
+# async fn example(app: Application) -> laravel::Result<()> {
 let server = testing::ready_server("eu-ranked").await;       // registered and ready: 127.0.0.1:7777
-let allocation = GameServers::allocate(AllocationRequest::new("eu").players(["7"])).await?;
+let packed = testing::ready_server("eu-ranked").capacity(2).label("version", "1.4.2").await;
+let allocation = GameServers::allocate("eu").players(["7", "9"]).await?;
 assert_eq!(allocation.server_id, server.id);
 
-app.travel(16.seconds());                                     // past 5 s × 3 without a heartbeat
+// The match server's report, as that server:
+app.post(format!("/game/matches/{}/result", allocation.match_id))
+    .token(&server.token)
+    .json(serde_json::json!({ "placements": [{ "player": "7", "place": 1 }, { "player": "9", "place": 2 }] }))
+    .await
+    .assert_ok();
+
+app.travel(61.seconds());                                     // a listener failed: its lease is over
+app.tick("game-server:outbox").await?;                        // the outbox sends the event again
 testing::sweep().await;                                       // the sweeper, now: MatchAbandoned
 # Ok(()) }
 ```
 
-`ready_server` goes through the same code as a registration, in the current organization, with a
-capacity of 1. `server.token` calls the match servers' routes as that server, and
-`server.signing_secret` checks a join token with the client crate's `JoinToken::verify`. A match
-server's own tests use the client crate's fake.
+`ready_server` goes through the same code as a registration, in the current organization: at
+`127.0.0.1` with a `game` port of 7777 and a capacity of 1, its fleet's labels, unless
+`.address(..)`, `.port(..)`, `.label(..)` or `.capacity(..)` says otherwise. `server.token` calls
+the match servers' routes as that server, and `server.signing_secret` checks a join token with
+the client crate's `JoinToken::verify`. Both crates' preludes name `GameServer`, `ServerState` and
+`Error`, so a test file globs one of them and imports the other's names by path. With the
+`organization` feature, `game_fleet_keys`, `game_servers`, `game_matches` and `match_results` are
+behind laravel-organization's guard: a test counts them inside an organization or with
+`GameMatch::without_organization_scope()`, as `app.assert_database_count("game_matches", ..)`
+outside one is refused. A match server's own tests use the client crate's fake.
 
 ## Organizations
 
 With the `organization` feature, a fleet key belongs to the laravel-organization organization
-current when it's issued (`--organization <id>` from the console), and a server registered with it
+current when it's issued (`--organization <slug or id>` from the console), and a server registered with it
 belongs to that organization and acts only in it, whatever it sends. Issuing a key or allocating
 a match with no organization current is `Config` (`500`), rather than act in none; without the
 feature everything is organization `0`'s.

@@ -124,7 +124,14 @@ async fn the_sweeper_takes_out_servers_that_missed_their_heartbeats_and_hands_th
     sweep(&cluster, 0).await;
     assert_eq!(cluster.server(&quick).await.state, ServerState::Ready);
     cluster.travel_to("2026-12-19T10:00:25Z");
-    sweep(&cluster, 0).await;
+    cluster
+        .app()
+        .command("game-server:sweep")
+        .await
+        .assert_successful()
+        .assert_error_output_contains(
+            "1 server missed its heartbeats and is unhealthy; 0 of its matches were abandoned.",
+        );
     assert_eq!(cluster.server(&quick).await.state, ServerState::Unhealthy);
 }
 
@@ -529,7 +536,7 @@ async fn the_prune_deletes_servers_that_ended_long_ago_and_their_labels_and_keep
         .await
         .assert_successful()
         .assert_error_output_contains(
-            "Pruned 1003 servers that ended and 1 events published more than 7 days ago.",
+            "Pruned 1003 servers that ended and 1 event published more than 7 days ago.",
         );
 
     let gone = [old, unhealthy, vec![reported.id.parse().unwrap()]].concat();

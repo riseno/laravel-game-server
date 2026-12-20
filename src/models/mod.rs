@@ -11,7 +11,7 @@ mod game_server;
 pub(crate) mod lifecycle;
 mod match_result;
 
-pub use allocation::{Allocation, AllocationRequest, GameServers};
+pub use allocation::{Allocation, AllocationRequest, GameServers, Seat};
 pub use fleet::Fleet;
 pub use fleet_key::{FleetKey, NewFleetKey, PendingRevoke, Revoked};
 pub use game_match::{GameMatch, MatchState};

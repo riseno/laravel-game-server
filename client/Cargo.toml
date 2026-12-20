@@ -25,11 +25,15 @@ ring = ["rustls/ring"]
 # A join token's payload and signature.
 base64 = "0.23"
 hmac = "0.13"
-# The app's API over HTTPS: rustls, on the provider the features pick, given to reqwest rather
-# than installed for the whole process.
-reqwest = { version = "0.13", default-features = false, features = ["json", "rustls-no-provider"] }
+# The app's API over HTTP/1.1 on hyper, with rustls on the provider the features pick, given to
+# this connector rather than installed for the whole process. Not reqwest: cargo would turn its TLS
+# features on for every reqwest in the game's build. All of these are in reqwest's tree anyway.
+http-body-util = "0.1"
+hyper = "1"
+hyper-rustls = { version = "0.27", default-features = false, features = ["http1", "tls12"] }
+hyper-util = { version = "0.1", default-features = false, features = ["client-legacy", "http1", "tokio"] }
 rustls = { version = "0.23", default-features = false, features = ["std"] }
-# The platform's roots for the app's certificate, as reqwest's own default; already in its tree.
+# The platform's roots for the app's certificate, as reqwest's own default.
 rustls-platform-verifier = "0.7"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
@@ -38,6 +42,9 @@ thiserror = "2"
 # Heartbeats run on a task of their own.
 tokio = { version = "1", features = ["rt", "sync", "time"] }
 tracing = "0.1"
+url = "2"
 
 [dev-dependencies]
+# A game's own plain reqwest, built beside the crate: it must behave as it does without it.
+reqwest = { version = "0.13", default-features = false }
 tokio = { version = "1", features = ["macros", "rt-multi-thread"] }

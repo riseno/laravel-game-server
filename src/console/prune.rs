@@ -8,6 +8,7 @@ use laravel::db::{self, col};
 use laravel::str::Ulid;
 use laravel::time::SignedDuration;
 
+use super::plural;
 use crate::integrations::organization::unscoped;
 use crate::models::lifecycle::ATTEMPTS;
 use crate::{GameServer, GameServerConfig};
@@ -66,7 +67,10 @@ impl PruneCommand {
                 .await?;
         }
         console.info(format!(
-            "Pruned {pruned} servers that ended and {events} events published more than {days} days ago."
+            "Pruned {pruned} {} that ended and {events} {} published more than {days} {} ago.",
+            plural(pruned, "server", "servers"),
+            plural(events, "event", "events"),
+            plural(days, "day", "days"),
         ));
         Ok(())
     }

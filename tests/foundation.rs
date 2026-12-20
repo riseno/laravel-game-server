@@ -7,7 +7,7 @@ use std::collections::BTreeMap;
 
 use common::{
     Cluster, ORGANIZATION, application, cluster, cluster_with, error, fleets, in_organization,
-    organization_flag, registration,
+    organization_flag, registration, unscoped,
 };
 use laravel::auth::{Authenticate, Authenticated};
 use laravel::db::{self, col, values};
@@ -624,6 +624,22 @@ async fn the_fleet_key_command_shows_a_key_once_and_revokes_one() {
     register(&cluster, &plain_text, registration())
         .await
         .assert_unauthorized();
+    let revoked_at = cluster
+        .on(0, async || {
+            unscoped(FleetKey::find(id.parse::<Ulid>().unwrap()))
+                .await
+                .unwrap()
+                .unwrap()
+                .revoked_at
+                .unwrap()
+        })
+        .await;
+    cluster
+        .app()
+        .command(&format!("game-server:fleet-key eu-ranked --revoke {id}{flag}"))
+        .await
+        .assert_successful()
+        .assert_error_output_contains(&format!("Fleet key {id} for eu-ranked was revoked already, at {revoked_at}: nothing changed, and 0 of its servers drain."));
     cluster
         .app()
         .command(&format!(
@@ -631,7 +647,54 @@ async fn the_fleet_key_command_shows_a_key_once_and_revokes_one() {
         ))
         .await
         .assert_failed()
-        .assert_error_output_contains("No key of the fleet \"eu-casual\"");
+        .assert_error_output_contains(&format!("No key of the fleet \"eu-casual\" has the id {id}: list them with `laravel game-server:fleet-key eu-casual --list`"));
+
+    // For scripts: the key alone as JSON, and the fleet's keys with their live servers.
+    let issued = cluster
+        .app()
+        .command(&format!("game-server:fleet-key eu-ranked --json{flag}"))
+        .await;
+    issued.assert_successful();
+    let issued: Value = serde_json::from_str(issued.output().trim()).unwrap();
+    assert_eq!(issued["fleet"], "eu-ranked");
+    let key = issued["key"].as_str().unwrap();
+    assert!(key.starts_with(&format!("{}|", issued["id"].as_str().unwrap())));
+    register(&cluster, key, registration())
+        .await
+        .assert_created();
+    let listed = cluster
+        .app()
+        .command(&format!(
+            "game-server:fleet-key eu-ranked --list --json{flag}"
+        ))
+        .await;
+    listed.assert_successful();
+    let listed: Value = serde_json::from_str(listed.output().trim()).unwrap();
+    assert_eq!(listed.as_array().unwrap().len(), 2);
+    assert_eq!(
+        (&listed[0]["id"], &listed[0]["live_servers"]),
+        (&json!(id), &json!(0))
+    );
+    assert!(listed[0]["revoked_at"].is_string() && listed[0]["last_used_at"].is_string());
+    assert_eq!(
+        (&listed[1]["id"], &listed[1]["live_servers"]),
+        (&issued["id"], &json!(1))
+    );
+    assert!(listed[1]["revoked_at"].is_null());
+    cluster
+        .app()
+        .command(&format!("game-server:fleet-key eu-ranked --list{flag}"))
+        .await
+        .assert_successful()
+        .assert_output_contains(id)
+        .assert_output_contains("Live servers");
+    cluster
+        .app()
+        .command(&format!(
+            "game-server:fleet-key eu-ranked --list --revoke {id}{flag}"
+        ))
+        .await
+        .assert_failed();
     cluster
         .app()
         .command("game-server:fleet-key eu-ranked --now")

@@ -7,6 +7,15 @@ pub(crate) mod sweep;
 
 use laravel::container::Registrar;
 
+/// `one` for a count of 1, else `many`, for the commands' lines.
+pub(crate) fn plural<'a, N: PartialEq + From<u8>>(
+    count: N,
+    one: &'a str,
+    many: &'a str,
+) -> &'a str {
+    if count == N::from(1) { one } else { many }
+}
+
 /// Register the commands and their schedules.
 pub(crate) fn register(app: &mut Registrar) {
     fleet_key::register(app);

@@ -2,6 +2,8 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
+use std::future::{Future, IntoFuture};
+use std::pin::Pin;
 
 use laravel::db::{self, Condition, Json, col, values};
 use laravel::str::Ulid;
@@ -10,6 +12,7 @@ use laravel_game_server_client::protocol::Team;
 use laravel_game_server_client::{Join, JoinToken};
 use serde::Serialize;
 
+use crate::error::Busy;
 use crate::integrations::organization::{current_organization, unscoped};
 use crate::models::fleet::{Fleets, check_labels, is_name};
 use crate::models::lifecycle::ATTEMPTS;
@@ -30,7 +33,7 @@ const LARGEST_SESSION: usize = 16 * 1_024;
 /// use laravel_game_server::prelude::*;
 ///
 /// # async fn example(players: Vec<u64>) -> laravel::Result<()> {
-/// let allocation = GameServers::allocate(AllocationRequest::new("eu").players(&players)).await?;
+/// let allocation = GameServers::allocate("eu").players(&players).await?;
 /// # Ok(()) }
 /// ```
 #[derive(Debug)]
@@ -38,18 +41,23 @@ const LARGEST_SESSION: usize = 16 * 1_024;
 pub struct GameServers;
 
 impl GameServers {
-    /// Allocate a match on a live server of the request's region (and fleet and labels) with a
+    /// A match in `region`, such as `eu`: chain what it needs, then await it. Awaiting it
+    /// allocates the match on a live server of the region (and fleet and labels asked for) with a
     /// free slot, fullest first, then oldest, in one transaction that claims the slot, so no two
     /// matches get it on any number of app servers. The server gets the match on its next
-    /// heartbeat; send each player the address, the port and **its own** join token. A retry with
-    /// the same allocation key returns the same match, with fresh join tokens.
+    /// heartbeat; send each player their [`seat`](Allocation::seat): the address, the ports and
+    /// **their own** join token. A retry with the same allocation key and players returns the
+    /// same match, with fresh join tokens.
     ///
     /// ```no_run
     /// use laravel_game_server::prelude::*;
     ///
     /// # async fn example(players: Vec<u64>) -> laravel::Result<()> {
-    /// let request = AllocationRequest::new("eu").label("mode", "ranked").allocation_key("ticket-81").players(&players);
-    /// match GameServers::allocate(request).await {
+    /// let allocation = GameServers::allocate("eu")
+    ///     .label("mode", "ranked")
+    ///     .allocation_key("ticket-81")
+    ///     .players(&players);
+    /// match allocation.await {
     ///     Ok(allocation) => println!("{}:{}", allocation.address, allocation.ports["game"]),
     ///     Err(error) if error.is_no_server_ready() => { /* try again in a moment */ }
     ///     Err(error) => return Err(error),
@@ -62,45 +70,77 @@ impl GameServers {
     ///
     /// # Errors
     ///
-    /// [`Error::NoServerReady`] when no server has a free slot, and nothing is written: try again
-    /// in a moment. [`Error::AllocationKeyUsed`] for the key of a match that ended or of other
-    /// players, [`Error::UnknownFleet`] for a fleet that isn't defined, [`Error::Invalid`] for a
-    /// request that can't be a match, saying what to fix, and, with the `organization` feature,
-    /// [`Error::Config`] when no organization is current.
-    pub async fn allocate(request: AllocationRequest) -> laravel::Result<Allocation> {
-        let (players, teams) = request.check()?;
-        if let Some(fleet) = &request.fleet {
-            let fleet = Fleets::current().await?.get(fleet)?;
-            if fleet.region_name() != request.region {
-                return Err(Error::invalid(
-                    "That fleet isn't in that region.",
-                    format!(
-                        ".fleet({:?}) is a fleet of region {:?}, not AllocationRequest::new({:?})'s: ask for its region, or another fleet",
-                        fleet.name,
-                        fleet.region_name(),
-                        request.region
-                    ),
-                )
-                .into());
-            }
-        }
-        let organization_id = current_organization("GameServers::allocate(..)")?;
-        let now = laravel::now().timestamp();
-        let placing = Placing {
-            request: &request,
-            players: &players,
-            teams: &teams,
-            organization_id,
-            now,
-        };
-        // Boxed: the transaction holds its body inline on the stack in debug builds.
-        let (match_id, players, server) =
-            unscoped(db::transaction_with_attempts(ATTEMPTS, async |_| {
-                Box::pin(placing.place()).await
-            }))
-            .await?;
-        sign(match_id, &players, server, now)
+    /// Awaiting it is [`Error::NoServerReady`] when no server has a free slot, and nothing is
+    /// written: try again in a moment (it's an expected answer, which isn't reported, and its
+    /// `503` says `Retry-After: 1`). [`Error::AllocationKeyUsed`] for the key of a match that
+    /// ended or of other players, [`Error::UnknownFleet`] for a fleet that isn't defined,
+    /// [`Error::Invalid`] for a request that can't be a match, saying what to fix, and, with the
+    /// `organization` feature, [`Error::Config`] when no organization is current.
+    pub fn allocate(region: impl Into<String>) -> AllocationRequest {
+        AllocationRequest::new(region)
     }
+}
+
+/// Allocates the match: see [`GameServers::allocate`].
+impl IntoFuture for AllocationRequest {
+    type Output = laravel::Result<Allocation>;
+    type IntoFuture = Pin<Box<dyn Future<Output = Self::Output> + Send>>;
+
+    fn into_future(self) -> Self::IntoFuture {
+        Box::pin(allocate(self))
+    }
+}
+
+/// The match `request` asks for, on the server whose slot it claimed.
+async fn allocate(request: AllocationRequest) -> laravel::Result<Allocation> {
+    let (players, teams) = request.check()?;
+    if let Some(fleet) = &request.fleet {
+        let fleet = Fleets::current().await?.get(fleet)?;
+        if fleet.region_name() != request.region {
+            return Err(Error::invalid(
+                "That fleet isn't in that region.",
+                format!(
+                    ".fleet({:?}) is a fleet of region {:?}, not GameServers::allocate({:?})'s: ask for its region, or another fleet",
+                    fleet.name,
+                    fleet.region_name(),
+                    request.region
+                ),
+            )
+            .into());
+        }
+    }
+    let organization_id = current_organization("GameServers::allocate(..)")?;
+    let now = laravel::now().timestamp();
+    let placing = Placing {
+        request: &request,
+        players: &players,
+        teams: &teams,
+        organization_id,
+        now,
+    };
+    // Boxed: the transaction holds its body inline on the stack in debug builds.
+    let (match_id, players, server) =
+        unscoped(db::transaction_with_attempts(ATTEMPTS, async |_| {
+            Box::pin(placing.place()).await
+        }))
+        .await?;
+    let expires_at = expiry(now)?;
+    Ok(Allocation {
+        match_id,
+        join_tokens: players
+            .iter()
+            .map(|player| {
+                let token = join_token(&server, match_id, player, expires_at);
+                (player.clone(), token)
+            })
+            .collect(),
+        join_tokens_expire_at: expires_at,
+        server_id: server.id,
+        fleet: server.fleet,
+        region: server.region,
+        address: server.address,
+        ports: server.ports.0,
+    })
 }
 
 /// One allocation's request, checked, and what it runs with.
@@ -236,12 +276,11 @@ impl Placing<'_> {
                 return Ok(server);
             }
         }
-        Err(Error::NoServerReady {
+        Err(Busy::answer(Error::NoServerReady {
             region: request.region.clone(),
             fleet: request.fleet.clone(),
             labels: request.labels.clone(),
-        }
-        .into())
+        }))
     }
 
     /// The server `id`, if this claims one of its slots: one conditional `UPDATE`, on the
@@ -268,57 +307,42 @@ fn claimable(now: Timestamp) -> Condition {
         & GameServer::matches.lt(GameServer::capacity)
 }
 
-/// The allocation of match `match_id` on `server`, with each of `players`' join tokens, good for
-/// `GAME_SERVER_JOIN_TOKEN_TTL_SECONDS` from `now`.
-fn sign(
-    match_id: Ulid,
-    players: &[String],
-    server: GameServer,
-    now: Timestamp,
-) -> laravel::Result<Allocation> {
+/// When join tokens signed at `now` expire: `GAME_SERVER_JOIN_TOKEN_TTL_SECONDS` later, to the
+/// second.
+fn expiry(now: Timestamp) -> laravel::Result<Timestamp> {
     let ttl = i64::try_from(GameServerConfig::current().join_token_ttl.as_secs())?;
-    let join_tokens_expire_at = Timestamp::from_second(now.as_second() + ttl)?;
-    let expires_at = u64::try_from(join_tokens_expire_at.as_second())?;
-    let join_tokens = players
-        .iter()
-        .map(|player| {
-            let join = Join {
-                match_id: match_id.to_string(),
-                player: player.clone(),
-                expires_at,
-            };
-            (
-                player.clone(),
-                JoinToken::sign(&server.signing_secret, &join),
-            )
-        })
-        .collect();
-    Ok(Allocation {
-        match_id,
-        server_id: server.id,
-        fleet: server.fleet,
-        region: server.region,
-        address: server.address,
-        ports: server.ports.0,
-        join_tokens,
-        join_tokens_expire_at,
-    })
+    Ok(Timestamp::from_second(now.as_second() + ttl)?)
+}
+
+/// `player`'s join token into match `match_id` on `server`, good until `expires_at`.
+fn join_token(server: &GameServer, match_id: Ulid, player: &str, expires_at: Timestamp) -> String {
+    let join = Join {
+        match_id: match_id.to_string(),
+        player: player.to_owned(),
+        // Before 1970 only on a clock that's wrong: expired, then.
+        expires_at: u64::try_from(expires_at.as_second()).unwrap_or(0),
+    };
+    JoinToken::sign(&server.signing_secret, &join)
 }
 
 /// What a match needs: a region, and the fleet, labels, players, teams and session it asks for.
+/// [`GameServers::allocate`] starts one, and awaiting it allocates the match.
 ///
-/// ```
-/// use laravel_game_server::AllocationRequest;
+/// ```no_run
+/// use laravel_game_server::prelude::*;
 ///
-/// let request = AllocationRequest::new("eu")
+/// # async fn example() -> laravel::Result<()> {
+/// let allocation = GameServers::allocate("eu")
 ///     .label("mode", "ranked")
 ///     .allocation_key("ticket-81")
 ///     .team("red", [7, 9])
 ///     .team("blue", [12, 14])
-///     .session(serde_json::json!({ "map": "dust" }));
+///     .session(serde_json::json!({ "map": "dust" }))
+///     .await?;
+/// # Ok(()) }
 /// ```
 #[derive(Clone, Debug, PartialEq)]
-#[must_use]
+#[must_use = "a match is allocated when its request is awaited"]
 pub struct AllocationRequest {
     pub(crate) region: String,
     pub(crate) fleet: Option<String>,
@@ -330,7 +354,8 @@ pub struct AllocationRequest {
 }
 
 impl AllocationRequest {
-    /// A match in `region`, such as `eu`: a fleet's region.
+    /// A match in `region`, such as `eu`: a fleet's region. The same as
+    /// [`GameServers::allocate`], for code that builds a request to await later.
     ///
     /// ```
     /// let request = laravel_game_server::AllocationRequest::new("eu").players(["7", "9"]);
@@ -350,7 +375,7 @@ impl AllocationRequest {
     /// Only a server of the fleet `fleet`, which is a fleet of the request's region.
     ///
     /// ```
-    /// let request = laravel_game_server::AllocationRequest::new("eu").fleet("eu-ranked");
+    /// let request = laravel_game_server::GameServers::allocate("eu").fleet("eu-ranked");
     /// ```
     pub fn fleet(mut self, fleet: impl Into<String>) -> Self {
         self.fleet = Some(fleet.into());
@@ -360,7 +385,7 @@ impl AllocationRequest {
     /// Only a server with the label `key` of `value`, its fleet's or its own.
     ///
     /// ```
-    /// let request = laravel_game_server::AllocationRequest::new("eu").label("version", "1.4.2");
+    /// let request = laravel_game_server::GameServers::allocate("eu").label("version", "1.4.2");
     /// ```
     pub fn label(mut self, key: impl Into<String>, value: impl Into<String>) -> Self {
         self.labels.insert(key.into(), value.into());
@@ -371,7 +396,7 @@ impl AllocationRequest {
     /// retry with it and the same players returns the same match, while the match lasts.
     ///
     /// ```
-    /// let request = laravel_game_server::AllocationRequest::new("eu").allocation_key("ticket-81");
+    /// let request = laravel_game_server::GameServers::allocate("eu").allocation_key("ticket-81");
     /// ```
     pub fn allocation_key(mut self, key: impl Into<String>) -> Self {
         self.allocation_key = Some(key.into());
@@ -384,7 +409,7 @@ impl AllocationRequest {
     ///
     /// ```
     /// let players: Vec<u64> = vec![7, 9];
-    /// let request = laravel_game_server::AllocationRequest::new("eu").players(&players);
+    /// let request = laravel_game_server::GameServers::allocate("eu").players(&players);
     /// ```
     pub fn players<P: ToString>(mut self, players: impl IntoIterator<Item = P>) -> Self {
         self.players
@@ -396,7 +421,7 @@ impl AllocationRequest {
     /// is on one team at most.
     ///
     /// ```
-    /// let request = laravel_game_server::AllocationRequest::new("eu").team("red", [7, 9]).team("blue", [12, 14]);
+    /// let request = laravel_game_server::GameServers::allocate("eu").team("red", [7, 9]).team("blue", [12, 14]);
     /// ```
     pub fn team<P: ToString>(
         mut self,
@@ -418,7 +443,7 @@ impl AllocationRequest {
     /// What the server gets with the match, such as the map: any JSON up to 16 KB.
     ///
     /// ```
-    /// let request = laravel_game_server::AllocationRequest::new("eu").session(serde_json::json!({ "map": "dust" }));
+    /// let request = laravel_game_server::GameServers::allocate("eu").session(serde_json::json!({ "map": "dust" }));
     /// ```
     pub fn session(mut self, session: serde_json::Value) -> Self {
         self.session = session;
@@ -434,7 +459,7 @@ impl AllocationRequest {
             return Err(Error::invalid(
                 "That region isn't valid.",
                 format!(
-                    "AllocationRequest::new({region:?}) isn't a region a fleet can have: give 1 to 64 of a-z, 0-9, -, _ and ., such as \"eu\""
+                    "GameServers::allocate({region:?}) isn't a region a fleet can have: give 1 to 64 of a-z, 0-9, -, _ and ., such as \"eu\""
                 ),
             ));
         }
@@ -560,16 +585,16 @@ fn is_text(text: &str, most: usize) -> bool {
 }
 
 /// Where a match got: its server, the address and ports players connect to, and each player's
-/// join token. Send each player **its own** token, never the whole map. `Debug` hides the tokens.
+/// join token. Send each player their [`seat`](Self::seat), never the whole map: `Serialize`
+/// leaves the join tokens out, and `Debug` hides them.
 ///
 /// ```no_run
 /// use laravel_game_server::prelude::*;
 ///
 /// # async fn example(players: Vec<u64>) -> laravel::Result<()> {
-/// let allocation = GameServers::allocate(AllocationRequest::new("eu").players(&players)).await?;
-/// let port = allocation.ports["game"];
-/// let token = &allocation.join_tokens["7"];
-/// println!("connect to {}:{port} with {token}", allocation.address);
+/// let allocation = GameServers::allocate("eu").players(&players).await?;
+/// let seat = allocation.seat(7).unwrap();
+/// println!("connect to {}:{} with {}", seat.address, seat.ports["game"], seat.token);
 /// # Ok(()) }
 /// ```
 #[derive(Clone, PartialEq, Eq, Serialize)]
@@ -583,26 +608,153 @@ pub struct Allocation {
     pub address: String,
     /// The server's ports by name, such as `{"game": 7777}`.
     pub ports: BTreeMap<String, u16>,
-    /// Each player's join token, by player.
+    /// Each player's join token, by player: their bearer credentials, so not serialized.
+    #[serde(skip)]
     pub join_tokens: BTreeMap<String, String>,
     /// When the join tokens expire: `GAME_SERVER_JOIN_TOKEN_TTL_SECONDS` after the allocation, to
     /// the second.
     pub join_tokens_expire_at: Timestamp,
 }
 
+impl Allocation {
+    /// `player`'s seat in the match: the address, the ports and their own join token, to send
+    /// that player. `None` for a player who isn't in the match.
+    ///
+    /// ```no_run
+    /// use laravel::prelude::*;
+    /// use laravel_game_server::prelude::*;
+    ///
+    /// # async fn example(red: Vec<u64>, blue: Vec<u64>, player: u64) -> laravel::Result<Json<Seat>> {
+    /// let allocation = GameServers::allocate("eu").team("red", &red).team("blue", &blue).await?;
+    /// Ok(Json(allocation.seat(player).or_abort(404)?))
+    /// # }
+    /// ```
+    #[must_use]
+    pub fn seat(&self, player: impl ToString) -> Option<Seat> {
+        let player = player.to_string();
+        Some(Seat {
+            match_id: self.match_id,
+            token: self.join_tokens.get(&player)?.clone(),
+            player,
+            address: self.address.clone(),
+            ports: self.ports.clone(),
+            expires_at: self.join_tokens_expire_at,
+        })
+    }
+}
+
 impl fmt::Debug for Allocation {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let join_tokens: BTreeMap<&String, &str> = self
+            .join_tokens
+            .keys()
+            .map(|player| (player, "[hidden]"))
+            .collect();
         formatter
             .debug_struct("Allocation")
-            .field("match_id", &self.match_id)
-            .field("server_id", &self.server_id)
+            .field("match_id", &format_args!("{}", self.match_id))
+            .field("server_id", &format_args!("{}", self.server_id))
             .field("fleet", &self.fleet)
             .field("region", &self.region)
             .field("address", &self.address)
             .field("ports", &self.ports)
-            .field("players", &self.join_tokens.keys().collect::<Vec<_>>())
-            .field("join_tokens", &"[hidden]")
+            .field("join_tokens", &join_tokens)
             .field("join_tokens_expire_at", &self.join_tokens_expire_at)
             .finish()
+    }
+}
+
+/// One player's seat in a match: where they connect, and their own join token, which the match
+/// server checks. A handler answers it as it is (`Serialize`); `Debug` hides the token.
+///
+/// ```no_run
+/// use laravel::prelude::*;
+/// use laravel_game_server::prelude::*;
+///
+/// # async fn example(game_match: GameMatch, player: u64) -> laravel::Result<Json<Seat>> {
+/// // A player who lost their connection, or whose token expired, while the match goes on:
+/// Ok(Json(game_match.seat(player).await?))
+/// # }
+/// ```
+#[derive(Clone, PartialEq, Eq, Serialize)]
+#[non_exhaustive]
+pub struct Seat {
+    pub match_id: Ulid,
+    pub player: String,
+    /// Where the player connects: the server's host name or IP address.
+    pub address: String,
+    /// The server's ports by name, such as `{"game": 7777}`.
+    pub ports: BTreeMap<String, u16>,
+    /// The player's join token: their bearer credential into the match.
+    pub token: String,
+    /// When the token expires.
+    pub expires_at: Timestamp,
+}
+
+impl fmt::Debug for Seat {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter
+            .debug_struct("Seat")
+            .field("match_id", &format_args!("{}", self.match_id))
+            .field("player", &self.player)
+            .field("address", &self.address)
+            .field("ports", &self.ports)
+            .field("token", &"[hidden]")
+            .field("expires_at", &self.expires_at)
+            .finish()
+    }
+}
+
+impl GameMatch {
+    /// `player`'s seat in the match, with a join token signed now: for a player who lost their
+    /// connection or their token, while the match is on its server. Each call signs a new token,
+    /// good for `GAME_SERVER_JOIN_TOKEN_TTL_SECONDS`.
+    ///
+    /// ```no_run
+    /// use laravel::prelude::*;
+    /// use laravel_game_server::prelude::*;
+    ///
+    /// # async fn example(match_id: laravel::str::Ulid, player: u64) -> laravel::Result<Json<Seat>> {
+    /// let game_match = GameMatch::find_or_fail(match_id).await?;
+    /// Ok(Json(game_match.seat(player).await?))
+    /// # }
+    /// ```
+    ///
+    /// # Errors
+    ///
+    /// [`Error::MatchEnded`] once the match completed or was abandoned, and [`Error::Invalid`]
+    /// for a player who isn't in it.
+    pub async fn seat(&self, player: impl ToString) -> laravel::Result<Seat> {
+        let player = player.to_string();
+        if self.state != MatchState::Allocated {
+            return Err(Error::MatchEnded {
+                match_id: self.id.to_string(),
+                state: self.state,
+            }
+            .into());
+        }
+        if !self.players.contains(&player) {
+            return Err(Error::invalid(
+                "That player isn't in that match.",
+                format!(
+                    "game_match.seat({player:?}): match {} has the players {:?}: give one of them",
+                    self.id, self.players.0
+                ),
+            )
+            .into());
+        }
+        // The match's server, whatever organization is current: the match's own.
+        let server = unscoped(GameServer::find(self.server_id))
+            .await?
+            .ok_or_else(|| laravel::Error::msg("the match's server is gone"))?;
+        let expires_at = expiry(laravel::now().timestamp())?;
+        Ok(Seat {
+            match_id: self.id,
+            token: join_token(&server, self.id, &player, expires_at),
+            player,
+            address: server.address,
+            ports: server.ports.0,
+            expires_at,
+        })
     }
 }

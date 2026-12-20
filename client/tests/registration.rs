@@ -65,6 +65,14 @@ async fn a_registration_the_app_would_refuse_is_refused_before_anything_is_sent(
             registration("ftp://app.example.com/game"),
             "such as https://app.example.com/game",
         ),
+        (
+            registration("http://app.example.com/game"),
+            "is http:// to another machine",
+        ),
+        (
+            registration(&url.replace("127.0.0.1", "0.0.0.0")),
+            "or call .allow_insecure_http() on a network you trust",
+        ),
     ];
     for (registration, expected) in cases {
         match GameServer::register(registration).await {
@@ -82,9 +90,15 @@ async fn a_registration_the_app_would_refuse_is_refused_before_anything_is_sent(
         registration(&url).capacity(100),
         sixteen_ports,
         registration(&format!("{url}/")).port("a-1", 65535),
+        registration(&url.replace("127.0.0.1", "localhost")),
+        registration(&url.replace("127.0.0.1", "[::1]")),
+        registration(&url.replace("127.0.0.1", "0.0.0.0")).allow_insecure_http(),
     ] {
         let result = GameServer::register(registration).await;
-        assert!(matches!(result, Err(Error::Http(_))), "{result:?}");
+        assert!(
+            matches!(result, Err(Error::Http { status: None, .. })),
+            "{result:?}"
+        );
     }
 }
 
@@ -109,42 +123,90 @@ fn answering(answer: String) -> (u16, std::thread::JoinHandle<String>) {
 }
 
 #[tokio::test]
-async fn a_redirect_to_another_host_doesnt_take_the_fleet_key_along() {
-    let (elsewhere, seen_elsewhere) =
-        answering("HTTP/1.1 500 Internal Server Error\r\ncontent-length: 0\r\n\r\n".to_owned());
+async fn a_redirect_isnt_followed_so_the_fleet_key_goes_nowhere_else() {
+    let elsewhere = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    elsewhere.set_nonblocking(true).unwrap();
     let (app, seen_by_app) = answering(format!(
-        "HTTP/1.1 307 Temporary Redirect\r\nlocation: http://127.0.0.1:{elsewhere}/game/servers\r\ncontent-length: 0\r\n\r\n"
+        "HTTP/1.1 307 Temporary Redirect\r\nlocation: http://{}/game/servers\r\ncontent-length: 0\r\n\r\n",
+        elsewhere.local_addr().unwrap()
     ));
 
-    let error = GameServer::register(registration(&format!("http://127.0.0.1:{app}/game")))
+    let url = format!("http://127.0.0.1:{app}/game");
+    let error = GameServer::register(registration(&url)).await.unwrap_err();
+    assert!(
+        matches!(&error, Error::Http { url: at, status: Some(307), .. } if *at == format!("{url}/servers")),
+        "{error:?}"
+    );
+    assert!(!error.to_string().contains("the fleet key"), "{error}");
+    assert!(
+        seen_by_app
+            .join()
+            .unwrap()
+            .contains("authorization: bearer 01k7xrwx0e4cmfrgz8f5t0xfjn|the fleet key")
+    );
+    assert_eq!(
+        elsewhere.accept().unwrap_err().kind(),
+        std::io::ErrorKind::WouldBlock,
+        "nothing went to the redirect's host"
+    );
+}
+
+#[tokio::test]
+async fn an_api_url_without_game_server_path_says_so() {
+    let (app, _) = answering(
+        "HTTP/1.1 404 Not Found\r\ncontent-type: text/html\r\ncontent-length: 9\r\n\r\nNot Found"
+            .to_owned(),
+    );
+
+    let error = GameServer::register(registration(&format!("http://127.0.0.1:{app}")))
         .await
         .unwrap_err();
-    assert!(matches!(error, Error::Http(_)), "{error:?}");
-    let (seen_by_app, seen_elsewhere) =
-        (seen_by_app.join().unwrap(), seen_elsewhere.join().unwrap());
+
     assert!(
-        seen_by_app.contains("authorization: bearer 01k7xrwx0e4cmfrgz8f5t0xfjn|the fleet key"),
-        "{seen_by_app}"
+        matches!(
+            error,
+            Error::Http {
+                status: Some(404),
+                ..
+            }
+        ),
+        "{error:?}"
     );
-    assert!(
-        seen_elsewhere.starts_with("post /game/servers"),
-        "{seen_elsewhere}"
+    assert_eq!(
+        error.to_string(),
+        format!(
+            "The app's API isn't at http://127.0.0.1:{app}/servers (404): give Registration::new(..) the app's URL and GAME_SERVER_PATH, /game unless it's set, such as https://app.example.com/game"
+        )
     );
-    assert!(
-        !seen_elsewhere.contains("authorization"),
-        "{seen_elsewhere}"
-    );
-    assert!(
-        !seen_elsewhere.contains("the fleet key"),
-        "{seen_elsewhere}"
-    );
+}
+
+/// A game's own reqwest with no TLS feature, in the same build as the crate, as a match server
+/// that calls another HTTP service has: cargo unifies a crate's features across the build, so the
+/// client crate mustn't turn on any of reqwest's.
+#[tokio::test]
+async fn a_games_own_plain_reqwest_client_works_beside_the_crate() {
+    let (port, served) = answering("HTTP/1.1 200 OK\r\ncontent-length: 2\r\n\r\nok".to_owned());
+
+    let client = reqwest::Client::new();
+    let answer = client
+        .get(format!("http://127.0.0.1:{port}/up"))
+        .send()
+        .await
+        .unwrap();
+
+    assert_eq!(answer.status(), 200);
+    assert_eq!(answer.text().await.unwrap(), "ok");
+    assert!(served.join().unwrap().starts_with("get /up"));
 }
 
 #[tokio::test]
 async fn a_server_speaks_https_without_installing_a_provider_for_the_process() {
     for url in [nowhere(), nowhere().replace("http:", "https:")] {
         let error = GameServer::register(registration(&url)).await.unwrap_err();
-        assert!(matches!(error, Error::Http(_)), "{error:?}");
+        assert!(
+            matches!(error, Error::Http { status: None, .. }),
+            "{error:?}"
+        );
         assert!(error.to_string().contains("Check the API URL"), "{error}");
         assert!(!error.to_string().contains("the fleet key"), "{error}");
     }

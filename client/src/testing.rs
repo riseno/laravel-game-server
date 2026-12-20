@@ -201,6 +201,55 @@ impl FakeApp {
         }
     }
 
+    /// Revoke the server's fleet key, as `game-server:fleet-key --revoke` does: a server with a
+    /// match is `draining` (no new match, its matches go on to their reports, and it shuts down
+    /// with the last one), and a server with none shuts down now, so `next_assignment` returns
+    /// `Ok(None)`.
+    ///
+    /// ```no_run
+    /// # async fn example(server: laravel_game_server_client::GameServer, app: laravel_game_server_client::testing::FakeApp, assignment: laravel_game_server_client::protocol::Assignment) -> Result<(), laravel_game_server_client::Error> {
+    /// use laravel_game_server_client::protocol::ServerState;
+    ///
+    /// app.drain();
+    /// tokio::time::sleep(std::time::Duration::from_millis(20)).await;     // the next heartbeat
+    /// assert_eq!(server.state(), ServerState::Draining);
+    /// server.report(&assignment).place("7", 1).await?;
+    /// assert_eq!(server.next_assignment().await?, None);
+    /// # Ok(()) }
+    /// ```
+    pub fn drain(&self) {
+        let mut app = self.app();
+        if !app.state.is_live() {
+            return;
+        }
+        if app
+            .matches
+            .iter()
+            .any(|game_match| game_match.ended.is_none())
+        {
+            app.state = ServerState::Draining;
+        } else {
+            app.end(ServerState::Shutdown);
+        }
+    }
+
+    /// Revoke the server's fleet key now, as `--revoke <id> --now` does: the server shuts down at
+    /// once and its matches are handed back, so `next_assignment` returns `Ok(None)` after its
+    /// next heartbeat.
+    ///
+    /// ```no_run
+    /// # async fn example(server: laravel_game_server_client::GameServer, app: laravel_game_server_client::testing::FakeApp) -> Result<(), laravel_game_server_client::Error> {
+    /// app.drain_now();
+    /// assert_eq!(server.next_assignment().await?, None);
+    /// # Ok(()) }
+    /// ```
+    pub fn drain_now(&self) {
+        let mut app = self.app();
+        if app.state.is_live() {
+            app.end(ServerState::Shutdown);
+        }
+    }
+
     /// The fake's answer to `call`: as the app's, with a server that isn't live answering with
     /// its state and no match, as the app's `410` does.
     pub(crate) fn on_status(&self, call: Call) -> Result<ServerStatus, Error> {
@@ -233,8 +282,8 @@ impl FakeApp {
     }
 
     /// The fake's answer to a report, in the app's order: `404` for a match it never assigned,
-    /// `422` for a report the app can't take, `recorded: false` for a match reported already,
-    /// `409` for a match handed back; else it completes the match.
+    /// `recorded: false` for a match reported already, `409` for a match handed back; else it
+    /// completes the match. The report was checked as the app checks it before it was sent.
     pub(crate) fn on_report(
         &self,
         match_id: &str,
@@ -261,22 +310,18 @@ impl FakeApp {
         else {
             return refused(404, "unknown_match", "That match isn't on this server.");
         };
-        if let Err(invalid) = report.check(&game_match.assignment.players) {
-            return refused(422, "invalid_game_server_input", invalid.reason);
-        }
         match game_match.ended {
             Some(Ended::Completed(_)) => return reported(false),
             Some(Ended::Abandoned) => return refused(409, "match_ended", "That match has ended."),
             None => game_match.ended = Some(Ended::Completed(report.clone())),
         }
-        if report.then_shutdown {
+        let last = app
+            .matches
+            .iter()
+            .all(|game_match| game_match.ended.is_some());
+        if report.then_shutdown || (last && app.state == ServerState::Draining) {
             app.end(ServerState::Shutdown);
-        } else if app.state == ServerState::Allocated
-            && app
-                .matches
-                .iter()
-                .all(|game_match| game_match.ended.is_some())
-        {
+        } else if last && app.state == ServerState::Allocated {
             app.state = ServerState::Ready;
         }
         reported(true)

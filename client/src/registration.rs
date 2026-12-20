@@ -2,7 +2,7 @@
 
 use std::collections::BTreeMap;
 
-use reqwest::Url;
+use url::{Host, Url};
 
 use crate::Error;
 use crate::protocol::RegisterRequest;
@@ -30,12 +30,14 @@ pub struct Registration {
     pub(crate) ports: BTreeMap<String, u16>,
     pub(crate) labels: BTreeMap<String, String>,
     pub(crate) capacity: u32,
+    pub(crate) insecure_http: bool,
 }
 
 impl Registration {
     /// A registration with the app's API at `api_url`, its URL and `GAME_SERVER_PATH`, such as
     /// `https://app.example.com/game`, and a key of the server's fleet, from
-    /// `laravel game-server:fleet-key`.
+    /// `laravel game-server:fleet-key`. An `http://` URL is refused outside this machine (see
+    /// [`allow_insecure_http`](Self::allow_insecure_http)).
     pub fn new(api_url: impl Into<String>, fleet_key: impl Into<String>) -> Self {
         Self {
             api_url: api_url.into(),
@@ -44,6 +46,7 @@ impl Registration {
             ports: BTreeMap::new(),
             labels: BTreeMap::new(),
             capacity: 1,
+            insecure_http: false,
         }
     }
 
@@ -91,6 +94,21 @@ impl Registration {
         self.capacity = capacity;
         self
     }
+
+    /// Take an `http://` API URL of another machine, on a network you trust, such as a private
+    /// network between containers. Over `http://` the fleet key, the server token and the signing
+    /// secret cross the network in the clear, so without this call `register` refuses such a URL;
+    /// `http://` to this machine (`localhost`, `127.0.0.1`, `::1`) needs no call.
+    ///
+    /// ```
+    /// # let fleet_key = "key";
+    /// let registration = laravel_game_server_client::Registration::new("http://app:8000/game", fleet_key)
+    ///     .allow_insecure_http();
+    /// ```
+    pub const fn allow_insecure_http(mut self) -> Self {
+        self.insecure_http = true;
+        self
+    }
 }
 
 impl Registration {
@@ -108,6 +126,12 @@ impl Registration {
                 self.api_url
             ));
         };
+        if api_url.scheme() == "http" && !self.insecure_http && !is_this_machine(&api_url) {
+            return invalid(format!(
+                "Registration::new({:?}, ..) is http:// to another machine, so the fleet key, the server token and the signing secret would cross the network in the clear: give the app's https:// URL, or call .allow_insecure_http() on a network you trust",
+                self.api_url
+            ));
+        }
         let Some(address) = &self.address else {
             return invalid(
                 "Registration::address(..) is required: give the host name or IP address players connect to, such as 203.0.113.7".into(),
@@ -157,6 +181,16 @@ impl Registration {
     }
 }
 
+/// Whether `url`'s host is this machine: `localhost`, or a loopback address.
+fn is_this_machine(url: &Url) -> bool {
+    match url.host() {
+        Some(Host::Domain(domain)) => domain == "localhost" || domain.ends_with(".localhost"),
+        Some(Host::Ipv4(ip)) => ip.is_loopback(),
+        Some(Host::Ipv6(ip)) => ip.is_loopback(),
+        None => false,
+    }
+}
+
 impl std::fmt::Debug for Registration {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         formatter
@@ -167,6 +201,7 @@ impl std::fmt::Debug for Registration {
             .field("ports", &self.ports)
             .field("labels", &self.labels)
             .field("capacity", &self.capacity)
+            .field("insecure_http", &self.insecure_http)
             .finish()
     }
 }

@@ -17,7 +17,9 @@ pub enum Error {
     /// The app refused the request, as its JSON body says: `code` is its `error`, such as
     /// `unknown_fleet_key`, and `message` its plain words.
     #[error(
-        "The app refused the request with {status} {code}: {message}. Check the fleet key, the server's registration and the app's GAME_SERVER_* settings"
+        "The app refused the request with {status} {code}: {}. {}",
+        message.trim_end_matches('.'),
+        advice(*status)
     )]
     Refused {
         status: u16,
@@ -59,7 +61,62 @@ pub enum Error {
     #[error("{0}")]
     Invalid(String),
 
-    /// The request didn't reach the app, or its answer couldn't be read.
-    #[error("The app couldn't be reached: {0}. Check the API URL and the network")]
-    Http(#[from] reqwest::Error),
+    /// The request didn't reach the app at `url` (`status` is `None`), or what answered it wasn't
+    /// the app's API (`status` is what answered, such as a wrong path's `404` or a proxy's `502`).
+    #[error("{}", unreachable(url, *status, message))]
+    Http {
+        url: String,
+        status: Option<u16>,
+        message: String,
+    },
+}
+
+/// What to do about a refusal with `status`.
+fn advice(status: u16) -> &'static str {
+    match status {
+        401 => "Check the fleet key, or the server token the registration answered",
+        404 => "Report only the matches this server's heartbeats brought",
+        409 => "The app handed the match's players back when it ended",
+        422 => "Fix what the message names",
+        429 => "Send fewer requests: the app's GAME_SERVER_*_PER_MINUTE settings limit them",
+        _ => "See the app's log",
+    }
+}
+
+/// [`Error::Http`]'s message: the network's failure, or what answered instead of the app.
+fn unreachable(url: &str, status: Option<u16>, message: &str) -> String {
+    match status {
+        None => format!(
+            "The app couldn't be reached at {url}: {message}. Check the API URL and the network"
+        ),
+        Some(404) => format!(
+            "The app's API isn't at {url} (404): give Registration::new(..) the app's URL and GAME_SERVER_PATH, /game unless it's set, such as https://app.example.com/game"
+        ),
+        Some(status) => format!(
+            "{url} answered {status} without the app's JSON body ({message}): check the API URL, and any proxy in front of the app"
+        ),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_refusal_says_what_to_do_about_its_status() {
+        let refused = |status| {
+            Error::Refused {
+                status,
+                code: "unknown_fleet_key".into(),
+                message: "That fleet key isn't valid.".into(),
+            }
+            .to_string()
+        };
+        assert_eq!(
+            refused(401),
+            "The app refused the request with 401 unknown_fleet_key: That fleet key isn't valid. Check the fleet key, or the server token the registration answered"
+        );
+        assert!(refused(409).ends_with("The app handed the match's players back when it ended"));
+        assert!(refused(500).ends_with("valid. See the app's log"));
+    }
 }

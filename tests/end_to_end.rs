@@ -48,9 +48,7 @@ async fn allocate(cluster: &Cluster) -> laravel::Result<Allocation> {
     let request = AllocationRequest::new("eu")
         .team("red", ["7"])
         .team("blue", ["9"]);
-    cluster
-        .on(0, async move || GameServers::allocate(request).await)
-        .await
+    cluster.on(0, async move || request.await).await
 }
 
 #[tokio::test]

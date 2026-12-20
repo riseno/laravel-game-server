@@ -23,6 +23,7 @@ const LARGEST_STATS: usize = 16 * 1_024;
 pub struct PendingReport {
     server: GameServer,
     match_id: String,
+    players: Vec<String>,
     teams: Vec<Team>,
     body: ReportRequest,
     /// The first `place_team` of a team the match doesn't have.
@@ -34,6 +35,7 @@ impl PendingReport {
         Self {
             server,
             match_id: assignment.match_id.clone(),
+            players: assignment.players.clone(),
             teams: assignment.teams.clone(),
             body: ReportRequest {
                 placements: Vec::new(),
@@ -132,15 +134,15 @@ impl PendingReport {
     }
 }
 
-/// Sends the report. Safe to retry: the app applies a match's result once, and answers a repeat
-/// as done.
+/// Checks the report as the app does ([`ReportRequest::check`]), then sends it. Safe to retry:
+/// the app applies a match's result once, and answers a repeat as done.
 ///
 /// # Errors
 ///
-/// [`Error::Invalid`] for a `place_team` of a team the match doesn't have, [`Error::Refused`]
-/// when the app refuses the report (`422 invalid_game_server_input` for one it can't take,
-/// `404 unknown_match`, or `409 match_ended` for a match it handed back), and [`Error::Http`]
-/// when it can't be reached.
+/// [`Error::Invalid`], before anything is sent, for a report the app would refuse (naming the
+/// player to place, for one) or a `place_team` of a team the match doesn't have;
+/// [`Error::Refused`] when the app refuses it (`404 unknown_match`, or `409 match_ended` for a
+/// match it handed back); and [`Error::Http`] when it can't be reached.
 impl IntoFuture for PendingReport {
     type Output = Result<(), Error>;
     type IntoFuture = Pin<Box<dyn Future<Output = Self::Output> + Send>>;
@@ -149,6 +151,12 @@ impl IntoFuture for PendingReport {
         Box::pin(async move {
             if let Some(error) = self.unknown_team {
                 return Err(error);
+            }
+            if let Err(invalid) = self.body.check(&self.players) {
+                return Err(Error::Invalid(format!(
+                    "report(..) of match {} {}",
+                    self.match_id, invalid.detail
+                )));
             }
             self.server.send_report(&self.match_id, &self.body).await
         })
@@ -182,8 +190,8 @@ pub struct InvalidReport {
 }
 
 impl ReportRequest {
-    /// The checks the app makes on a report of a match of `players`, so the app, the fake and a
-    /// server that wants to check first all refuse the same reports: every player placed once, no
+    /// The checks the app makes on a report of a match of `players`, which a [`PendingReport`]
+    /// makes before it's sent, so the two refuse the same reports: every player placed once, no
     /// one else, places from 1 (players who tie share one); scores only of the match's players;
     /// stats up to 16 KB as JSON.
     ///

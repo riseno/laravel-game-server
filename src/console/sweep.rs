@@ -4,6 +4,7 @@
 use laravel::console::{Console, clap};
 use laravel::container::Registrar;
 
+use super::plural;
 use crate::models::ending;
 
 /// Take out the servers that missed their heartbeats, and hand their matches back.
@@ -15,9 +16,13 @@ pub(crate) struct SweepCommand;
 impl SweepCommand {
     async fn handle(self, console: &mut Console) -> laravel::Result<()> {
         let swept = ending::sweep().await?;
+        let (servers, matches) = (swept.servers, swept.matches);
+        let their = plural(servers, "its", "their");
         console.info(format!(
-            "{} servers missed their heartbeats and are unhealthy; {} of their matches were abandoned.",
-            swept.servers, swept.matches
+            "{servers} {} missed {their} heartbeats and {} unhealthy; {matches} of {their} matches {} abandoned.",
+            plural(servers, "server", "servers"),
+            plural(servers, "is", "are"),
+            plural(matches, "was", "were"),
         ));
         Ok(())
     }

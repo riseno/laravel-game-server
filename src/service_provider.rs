@@ -1,9 +1,10 @@
 use laravel::config::{Config, Env, Section};
 use laravel::container::{Container, Registrar};
 use laravel::foundation::ServiceProvider;
-use laravel::http::{IntoResponse, Json};
+use laravel::http::{IntoResponse, Json, Request, Response, StatusCode};
 use laravel::time::ExactDuration;
 
+use crate::error::Busy;
 use crate::models::fleet::Fleets;
 use crate::{Error, Fleet};
 
@@ -69,18 +70,11 @@ impl ServiceProvider for GameServerServiceProvider {
         app.instance(Fleets::new(&self.fleets));
         // A refusal tells a JSON client what it is and why, in plain words, and leaves the
         // developer's message, which names the calls to make, to the log. The match servers'
-        // routes always expect JSON.
-        app.errors().render(|refusal: &Error, request, status| {
-            if matches!(refusal, Error::Config { .. }) {
-                return None;
-            }
-            // The message may echo a fleet's or a match's id from a request: one line in the log.
-            let message = refusal.to_string().replace(char::is_control, " ");
-            tracing::debug!(error = refusal.code(), "{message}");
-            request
-                .expects_json()
-                .then(|| (status, Json(refusal.body())).into_response())
-        });
+        // routes always expect JSON. A full fleet is an expected answer: not reported.
+        app.errors()
+            .render(render)
+            .render(|busy: &Busy, request, status| render(&busy.0, request, status))
+            .dont_report::<Busy>();
         crate::console::register(app);
         crate::events::outbox::register(app);
         crate::http::register(app);
@@ -91,6 +85,19 @@ impl ServiceProvider for GameServerServiceProvider {
         Fleets::check(&self.fleets)?;
         Ok(())
     }
+}
+
+/// `refusal`'s answer to a request that expects JSON; a `Config` error renders as any failure.
+fn render(refusal: &Error, request: &Request, status: StatusCode) -> Option<Response> {
+    if matches!(refusal, Error::Config { .. }) {
+        return None;
+    }
+    // The message may echo a fleet's or a match's id from a request: one line in the log.
+    let message = refusal.to_string().replace(char::is_control, " ");
+    tracing::debug!(error = refusal.code(), "{message}");
+    request
+        .expects_json()
+        .then(|| (status, Json(refusal.body())).into_response())
 }
 
 /// The crate's settings, read from these variables, then changed in code if the app likes:

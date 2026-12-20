@@ -55,7 +55,7 @@ pub(crate) async fn report(
 }
 
 /// The error that says what to fix in `report`, a result of `game_match`, if there's one: the
-/// client crate's checks, so the app and the fake refuse the same reports.
+/// client crate's checks, so the app and a match server's report refuse the same ones.
 fn check(game_match: &GameMatch, report: &ReportRequest) -> Result<(), Error> {
     report.check(&game_match.players).map_err(|invalid| {
         Error::invalid(

@@ -22,9 +22,7 @@ use serde_json::json;
 
 /// `request`, allocated on instance 0.
 async fn allocate(cluster: &Cluster, request: AllocationRequest) -> laravel::Result<Allocation> {
-    cluster
-        .on(0, async move || GameServers::allocate(request).await)
-        .await
+    cluster.on(0, async move || request.await).await
 }
 
 /// The crate's error of a refused allocation of `request`.
@@ -175,6 +173,80 @@ async fn a_match_goes_to_a_ready_server_with_each_players_join_token_signed_with
             "teams": [{ "name": "red", "players": ["7"] }, { "name": "blue", "players": ["9"] }],
             "session": { "map": "dust" },
         }] } }));
+}
+
+#[tokio::test]
+async fn each_player_gets_their_own_seat_and_a_live_match_signs_a_fresh_one() {
+    let cluster = cluster_with(1, |url, _| {
+        application(url)
+            .with_env("GAME_SERVER_JOIN_TOKEN_TTL_SECONDS", "60")
+            .with_providers(|providers| {
+                providers.add(fleets());
+            })
+    })
+    .await;
+    cluster.travel_to("2026-12-19T10:00:00Z");
+    let registered = cluster.ready("eu-ranked").await;
+    let allocation = allocate(&cluster, GameServers::allocate("eu").players([7, 9]))
+        .await
+        .unwrap();
+
+    // `Json(allocation)` gives a caller no one's join token.
+    let json = serde_json::to_value(&allocation).unwrap();
+    assert_eq!(json["match_id"], allocation.match_id.to_string());
+    assert_eq!(json["address"], "203.0.113.7");
+    assert!(json.get("join_tokens").is_none(), "{json}");
+
+    let seat = allocation.seat(7).unwrap();
+    assert_eq!(seat.token, allocation.join_tokens["7"]);
+    assert_eq!(
+        serde_json::to_value(&seat).unwrap(),
+        json!({
+            "match_id": allocation.match_id.to_string(),
+            "player": "7",
+            "address": "203.0.113.7",
+            "ports": { "game": 7777 },
+            "token": allocation.join_tokens["7"],
+            "expires_at": "2026-12-19T10:01:00Z",
+        })
+    );
+    assert!(allocation.seat("11").is_none(), "not in the match");
+    let debug = format!("{seat:?} {allocation:?}");
+    assert!(!debug.contains(&seat.token), "{debug}");
+    assert!(
+        debug.contains(&format!("match_id: {}", allocation.match_id)),
+        "ULIDs as text: {debug}"
+    );
+
+    // Later, while the match goes on, a seat with a token signed then.
+    cluster.travel_to("2026-12-19T10:05:00Z");
+    let game_match = cluster.game_match(allocation.match_id).await;
+    let fresh = cluster
+        .on(0, async || game_match.seat("9").await.unwrap())
+        .await;
+    let now = at("2026-12-19T10:05:00Z");
+    assert_eq!(
+        (fresh.player.as_str(), fresh.expires_at),
+        ("9", now + 60.seconds())
+    );
+    assert_eq!(fresh.ports["game"], 7777);
+    let join = JoinToken::verify(&registered.signing_secret, &fresh.token, clock(now)).unwrap();
+    assert_eq!(
+        (join.match_id, join.player),
+        (allocation.match_id.to_string(), "9".to_owned())
+    );
+
+    let stranger = cluster
+        .on(0, async || game_match.seat(11).await.unwrap_err())
+        .await;
+    assert_eq!(error(&stranger).code(), "invalid_game_server_input");
+    assert!(stranger.to_string().contains("game_match.seat(\"11\")"));
+    end(&cluster, allocation.match_id, MatchState::Completed).await;
+    let ended = cluster.game_match(allocation.match_id).await;
+    let refused = cluster
+        .on(0, async || ended.seat(7).await.unwrap_err())
+        .await;
+    assert!(refused.is_match_ended(), "{refused}");
 }
 
 #[tokio::test]
@@ -432,6 +504,69 @@ async fn a_retry_with_the_allocation_key_gets_the_same_match_with_fresh_tokens()
 }
 
 #[tokio::test]
+async fn a_full_fleet_is_an_expected_answer_that_isnt_reported() {
+    async fn play() -> laravel::Result<Json<Allocation>> {
+        let request = AllocationRequest::new("eu").players(["7"]);
+        let allocation = in_organization(async || request.await).await?;
+        Ok(Json(allocation))
+    }
+    async fn misconfigured() -> laravel::Result<()> {
+        Err(Error::Config {
+            setting: "GAME_SERVER_PATH".into(),
+            message: "is wrong".into(),
+        }
+        .into())
+    }
+    let cluster = cluster_with(1, |url, _| {
+        application(url)
+            .with_providers(|providers| {
+                providers.add(fleets());
+            })
+            .with_routing(|routing, _| {
+                routing.routes(|route| {
+                    route.get("/play", play);
+                    route.get("/misconfigured", misconfigured);
+                });
+            })
+    })
+    .await;
+
+    // A handler that answers it with `?`, as an app's would: a 503 to come back in a second,
+    // with nothing in the error log or the reporters.
+    cluster
+        .app()
+        .get("/play")
+        .header("accept", "application/json")
+        .await
+        .assert_status(503)
+        .assert_header("retry-after", "1")
+        .assert_exact_json(json!({
+            "message": "No game server is free right now: try again in a moment.",
+            "error": "no_server_ready",
+            "region": "eu",
+            "fleet": null,
+            "labels": {},
+        }))
+        .assert_nothing_reported();
+    let error = allocate(&cluster, AllocationRequest::new("eu").players(["7"]))
+        .await
+        .unwrap_err();
+    assert!(error.is_no_server_ready());
+    assert!(matches!(
+        Error::from_laravel(&error),
+        Some(Error::NoServerReady { .. })
+    ));
+
+    // A setting that's wrong is still a failure.
+    cluster
+        .app()
+        .get("/misconfigured")
+        .await
+        .assert_status(500)
+        .assert_reported::<Error>();
+}
+
+#[tokio::test]
 async fn a_key_whose_allocation_found_no_server_is_free_for_the_next() {
     let cluster = cluster(1).await;
     let keyed = || {
@@ -459,7 +594,7 @@ async fn two_allocations_at_once_with_one_key_make_one_match() {
                 let request = AllocationRequest::new("eu")
                     .allocation_key("ticket-81")
                     .players([7, 9]);
-                GameServers::allocate(request).await.unwrap()
+                request.await.unwrap()
             })
         })
         .await;
@@ -487,7 +622,7 @@ async fn many_allocations_at_once_on_several_app_servers_give_each_slot_once() {
     let results = cluster
         .race(24, |i| {
             Box::pin(async move {
-                match GameServers::allocate(AllocationRequest::new("eu").players([i])).await {
+                match GameServers::allocate("eu").players([i]).await {
                     Ok(allocation) => Some(allocation),
                     Err(error) if error.is_no_server_ready() => None,
                     Err(error) => panic!("{error}"),
@@ -555,9 +690,7 @@ async fn an_allocation_skips_a_server_another_holds_rather_than_wait() {
     tokio::time::sleep(Duration::from_millis(300)).await;
     let started = std::time::Instant::now();
     let allocation = cluster
-        .on(1, async || {
-            GameServers::allocate(AllocationRequest::new("eu").players([7])).await
-        })
+        .on(1, async || GameServers::allocate("eu").players([7]).await)
         .await
         .unwrap();
     assert!(started.elapsed() < Duration::from_secs(1), "it didn't wait");
@@ -575,9 +708,7 @@ async fn an_allocation_waits_for_a_held_server_when_no_other_is_left() {
     let holder = hold(&cluster, id(&only), Duration::from_millis(800));
     tokio::time::sleep(Duration::from_millis(300)).await;
     let allocation = cluster
-        .on(1, async || {
-            GameServers::allocate(AllocationRequest::new("eu").players([7])).await
-        })
+        .on(1, async || GameServers::allocate("eu").players([7]).await)
         .await
         .unwrap();
     assert_eq!(allocation.server_id, id(&only), "its second slot");
@@ -596,12 +727,12 @@ async fn a_request_that_cant_be_a_match_is_refused_before_anything_is_written() 
         (
             AllocationRequest::new("Europe West").players([7]),
             "That region isn't valid.",
-            "AllocationRequest::new(\"Europe West\")",
+            "GameServers::allocate(\"Europe West\")",
         ),
         (
             AllocationRequest::new("").players([7]),
             "That region isn't valid.",
-            "AllocationRequest::new(\"\")",
+            "GameServers::allocate(\"\")",
         ),
         (
             eu().fleet("EU Ranked"),
@@ -768,6 +899,45 @@ async fn ready_server_gives_a_test_a_ready_server_that_allocation_finds() {
         .assert_ok()
         .assert_json_path("data.state", "allocated");
 
+    // A server of a test's own: two matches at once, its own label and ports.
+    let packed = cluster
+        .on(0, async || {
+            testing::ready_server("eu-ranked")
+                .address("10.0.0.7")
+                .port("voice", 7778)
+                .label("version", "1.4.2")
+                .capacity(2)
+                .await
+        })
+        .await;
+    let row = cluster.row(&packed.id.to_string()).await;
+    assert_eq!(
+        (row.address.as_str(), row.capacity, row.state),
+        ("10.0.0.7", 2, ServerState::Ready)
+    );
+    assert_eq!(
+        row.ports.0,
+        BTreeMap::from([("game".to_owned(), 7777), ("voice".to_owned(), 7778)])
+    );
+    assert_eq!(
+        row.labels.0,
+        BTreeMap::from([
+            ("mode".to_owned(), "ranked".to_owned()),
+            ("version".to_owned(), "1.4.2".to_owned())
+        ])
+    );
+    for player in [8, 9] {
+        let allocation = allocate(
+            &cluster,
+            GameServers::allocate("eu")
+                .label("version", "1.4.2")
+                .players([player]),
+        )
+        .await
+        .unwrap();
+        assert_eq!(allocation.server_id, packed.id);
+    }
+
     let app = cluster.app().clone();
     let panicked = tokio::spawn(async move {
         app.scope(async || in_organization(async || testing::ready_server("nowhere").await).await)
@@ -837,9 +1007,7 @@ mod organizations {
                                      request: AllocationRequest| {
             cluster
                 .on(0, async || {
-                    organization
-                        .execute(|| GameServers::allocate(request))
-                        .await
+                    organization.execute(|| request.into_future()).await
                 })
                 .await
         };
@@ -857,7 +1025,7 @@ mod organizations {
         assert_eq!(leith_match.server_id, leiths, "one key per organization");
         let outside = cluster
             .app()
-            .scope(async || GameServers::allocate(keyed()).await)
+            .scope(async || keyed().await)
             .await
             .unwrap_err();
         assert_eq!(error(&outside).code(), "game_server_misconfigured");

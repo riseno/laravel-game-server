@@ -20,6 +20,6 @@ pub mod prelude {
     pub use crate::{
         AbandonReason, Allocation, AllocationRequest, Error, Fleet, FleetKey, GameMatch,
         GameServer, GameServerConfig, GameServerError, GameServerServiceProvider, GameServers,
-        MatchAbandoned, MatchCompleted, MatchResult, MatchState, ServerState,
+        MatchAbandoned, MatchCompleted, MatchResult, MatchState, Seat, ServerState,
     };
 }

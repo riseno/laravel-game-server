@@ -9,20 +9,21 @@ MySQL, safe on any number of app servers. The [README](README.md) shows each par
 - Fleets defined in code on `GameServerServiceProvider`: a region, labels, and a heartbeat period
   and how many may be missed. Boot refuses a fleet or a `GAME_SERVER_*` setting that can't work,
   naming what to fix.
-- Fleet keys (`FleetKey::issue`, `revoke`, `game-server:fleet-key`), `{id}|{secret}` kept as their
-  SHA-256 and compared in constant time; a fleet can have several at once. A revoked key's servers
-  drain (`draining`: no new match, shut down when their last ends), or shut down at once with
-  `revoke().now()` and `--now`.
+- Fleet keys (`FleetKey::issue`, `revoke`, `game-server:fleet-key` with `--list`, `--json` and
+  `--organization <slug or id>`), `{id}|{secret}` kept as their SHA-256 and compared in constant
+  time; a fleet can have several at once. A revoked key's servers drain (`draining`: no new match,
+  shut down when their last ends), or shut down at once with `revoke().now()` and `--now`.
 - The match servers' HTTP API under `GAME_SERVER_PATH`: register with a fleet key, `ready`,
   heartbeats that bring every match the server has, results, and `DELETE`, behind the
   `ServerTokens` guard, registrations rate-limited per fleet key and requests per server. A
   server's own labels can't use a key any fleet sets.
-- `GameServers::allocate(AllocationRequest)`: a match on a live, healthy server of the region,
+- `GameServers::allocate(region)...await`: a match on a live, healthy server of the region,
   fleet and labels with a free slot, fullest first, claimed in one transaction with
   `FOR UPDATE SKIP LOCKED` and one conditional `UPDATE`, so a slot goes to one match on any number
-  of app servers; `NoServerReady` writes nothing; an allocation key makes retries with the same
-  players get the same match; a join token per player, signed with HMAC-SHA256 by the server's
-  own secret.
+  of app servers; `NoServerReady` writes nothing, says `Retry-After: 1` and isn't reported; an
+  allocation key makes retries with the same players get the same match; a join token per player,
+  signed with HMAC-SHA256 by the server's own secret, sent in each player's `Seat`
+  (`allocation.seat(player)`, and `game_match.seat(player)` for a fresh one).
 - Results applied once, however often and on however many app servers they're sent, with
   `then_shutdown` taking the server out in the same transaction, so no allocation lands between
   them.
@@ -37,23 +38,26 @@ MySQL, safe on any number of app servers. The [README](README.md) shows each par
 - Feature `organization`: keys, servers, matches and results per laravel-organization
   organization, the organization always the key's, and events fired as the match's; a key or an
   allocation with no organization current is refused.
-- `testing::ready_server` and `testing::sweep`, and errors with a status, a client's message and a
-  JSON body.
+- `testing::ready_server` (with its address, ports, labels and capacity) and `testing::sweep`, and
+  errors with a status, a client's message and a JSON body.
 
 ## laravel-game-server-client: Unreleased
 
 0.1.0, the first version: the match server's side, for tokio and Bevy servers, with no Laravel
 dependency. Its [README](client/README.md) shows each part.
 
-- `GameServer::register(Registration)`, checked as the app would, with heartbeats on a tokio task
-  that retry after a failure and stop at the app's `410`, the last clone, or `shutdown()`.
+- `GameServer::register(Registration)`, checked as the app would (an `http://` API URL only to
+  this machine, or with `.allow_insecure_http()`), with heartbeats on a tokio task that retry
+  after a failure and stop at the app's `410`, the last clone, or `shutdown()`.
 - `ready`, `next_assignment` (each match once), `assignments`, `state` (`Draining` once its key is
   revoked), `verify_join` (the token checked locally, with one shared, spaced heartbeat for a
   player who arrives before their match), `report(..)` with places, teams, scores, stats and
-  `then_shutdown`, and `shutdown`.
+  `then_shutdown`, checked as the app checks it before it's sent, and `shutdown`.
 - `GameServer::fake()` and `FakeApp`: the same code above the HTTP layer, answering and refusing
-  as the app does, with `expired_join_token` for a player whose token ran out.
+  as the app does, with `expired_join_token` for a player whose token ran out, and `take_out`,
+  `drain` and `drain_now` for the ways the app takes a server out.
 - `protocol`, every body of the HTTP API; `JoinToken::sign` and `verify`; and
   `ReportRequest::check`, the app's own checks of a result.
-- HTTPS on rustls with the aws-lc-rs provider by default, or ring with the `ring` feature, given
-  to the client alone, and the system's CA certificates.
+- HTTP/1.1 on hyper, with HTTPS on rustls with the aws-lc-rs provider by default, or ring with the
+  `ring` feature, given to the client alone, and the system's CA certificates; no reqwest, so a
+  game's own reqwest keeps the features it asks for.

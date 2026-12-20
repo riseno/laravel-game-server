@@ -20,7 +20,7 @@ use serde_json::{Value, json};
 async fn allocate_when_free(players: [String; 2]) -> Allocation {
     let started = Instant::now();
     loop {
-        match GameServers::allocate(AllocationRequest::new("eu").players(players.clone())).await {
+        match GameServers::allocate("eu").players(players.clone()).await {
             Ok(allocation) => return allocation,
             Err(error) if error.is_no_server_ready() => {
                 assert!(
@@ -61,7 +61,8 @@ async fn no_match_lands_on_a_server_after_its_then_shutdown_report_on_any_app_se
         let server = cluster.ready_with("eu-ranked", capacity(4)).await;
         let first = cluster
             .on(0, async || {
-                GameServers::allocate(AllocationRequest::new("eu").players(["7", "9"]))
+                GameServers::allocate("eu")
+                    .players(["7", "9"])
                     .await
                     .unwrap()
                     .match_id
@@ -85,7 +86,7 @@ async fn no_match_lands_on_a_server_after_its_then_shutdown_report_on_any_app_se
                         return None;
                     }
                     let request = AllocationRequest::new("eu").players([format!("{i}")]);
-                    match GameServers::allocate(request).await {
+                    match request.await {
                         Ok(allocation) => Some(allocation.match_id),
                         Err(error) if error.is_no_server_ready() => None,
                         Err(error) => panic!("{error}"),
@@ -151,7 +152,8 @@ async fn many_app_servers_allocating_at_once_share_a_small_fleet_each_slot_once(
     let stale = cluster.ready("eu-ranked").await;
     let lost = cluster
         .on(0, async || {
-            GameServers::allocate(AllocationRequest::new("eu").players(["1"]))
+            GameServers::allocate("eu")
+                .players(["1"])
                 .await
                 .unwrap()
                 .match_id

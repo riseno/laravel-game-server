@@ -23,7 +23,7 @@ use crate::{MatchState, ServerState};
 /// use laravel_game_server::prelude::*;
 ///
 /// # async fn example(players: Vec<u64>) -> laravel::Result<()> {
-/// match GameServers::allocate(AllocationRequest::new("eu").players(&players)).await {
+/// match GameServers::allocate("eu").players(&players).await {
 ///     Ok(allocation) => { /* send each player allocation.address and their join token */ }
 ///     Err(error) if error.is_no_server_ready() => { /* try again in a moment */ }
 ///     Err(error) => return Err(error),
@@ -126,6 +126,22 @@ pub enum Error {
     Config { setting: String, message: String },
 }
 
+/// [`Error::NoServerReady`] as `allocate` returns it: an expected answer, not a failure, though
+/// it's a `503`, so the provider keeps it out of the error log and the reporters
+/// (`dont_report`), and it says to come back in a second (`Retry-After: 1`).
+/// [`Error::from_laravel`] and the checks find the error inside.
+#[derive(Debug, thiserror::Error, Status)]
+#[error(transparent)]
+#[status(503)]
+pub(crate) struct Busy(pub(crate) Error);
+
+impl Busy {
+    /// `error` as the `laravel::Error` of an expected answer.
+    pub(crate) fn answer(error: Error) -> laravel::Error {
+        laravel::Error::from(Self(error)).with_header("retry-after", "1")
+    }
+}
+
 /// `NoServerReady`'s fleet and labels, for its message.
 fn describe(fleet: Option<&str>, labels: &BTreeMap<String, String>) -> String {
     let mut described = fleet.map_or(String::new(), |fleet| format!(", fleet {fleet:?}"));
@@ -210,7 +226,9 @@ impl Error {
     /// ```
     #[must_use]
     pub fn from_laravel(error: &laravel::Error) -> Option<&Self> {
-        error.downcast_ref::<Self>()
+        error
+            .downcast_ref::<Self>()
+            .or_else(|| Some(&error.downcast_ref::<Busy>()?.0))
     }
 }
 
@@ -226,7 +244,7 @@ macro_rules! checks {
         /// use laravel_game_server::prelude::*;
         ///
         /// # async fn example(players: Vec<u64>) -> laravel::Result<()> {
-        /// match GameServers::allocate(AllocationRequest::new("eu").players(&players)).await {
+        /// match GameServers::allocate("eu").players(&players).await {
         ///     Err(error) if error.is_no_server_ready() => { /* try again in a moment */ }
         ///     result => { result?; }
         /// }
@@ -266,7 +284,7 @@ macro_rules! checks {
         impl GameServerError for laravel::Error {
             $(
                 fn $method(&self) -> bool {
-                    matches!(self.downcast_ref(), Some(Error::$variant { .. }))
+                    matches!(Error::from_laravel(self), Some(Error::$variant { .. }))
                 }
             )*
         }

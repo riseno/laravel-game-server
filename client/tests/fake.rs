@@ -181,42 +181,42 @@ async fn a_report_places_each_teams_players_and_is_kept_once() {
 }
 
 #[tokio::test]
-async fn the_fake_refuses_a_report_the_app_would_and_keeps_nothing() {
+async fn a_report_the_app_would_refuse_is_refused_before_its_sent() {
     let (server, app) = GameServer::fake();
     let assignment = app.assign(Assignment::new(["7", "9"]));
     let report = || server.report(&assignment);
     let cases = [
-        (
-            report().place("7", 1),
-            "Every player of the match needs a placement.",
-        ),
+        (report().place("7", 1), r#"doesn't place "9""#),
         (
             report().place("7", 1).place("9", 2).place("4", 3),
-            "A placement names a player who isn't in that match.",
+            r#"places "4", who isn't one of the match's players"#,
         ),
         (
             report().place("7", 1).place("7", 2).place("9", 3),
-            "A player is placed twice.",
+            r#"places "7" twice"#,
         ),
-        (report().place("7", 0).place("9", 1), "Places start at 1."),
+        (report().place("7", 0).place("9", 1), r#"places "7" at 0"#),
         (
             report().place("7", 1).place("9", 2).score("4", 3),
-            "A score names a player who isn't in that match.",
+            r#"scores "4", who isn't one of the match's players"#,
         ),
         (
             report()
                 .place("7", 1)
                 .place("9", 2)
                 .stats(json!({"pad": "x".repeat(16_375)})),
-            "Those stats are too large.",
+            "has stats of 16385 bytes as JSON",
         ),
     ];
-    for (pending, reason) in cases {
-        let (status, code, message) = refused(pending.await);
-        assert_eq!(
-            (status, code.as_str(), message.as_str()),
-            (422, "invalid_game_server_input", reason)
-        );
+    for (pending, expected) in cases {
+        match pending.await {
+            Err(Error::Invalid(message)) => assert!(
+                message.starts_with(&format!("report(..) of match {} ", assignment.match_id))
+                    && message.contains(expected),
+                "{message}"
+            ),
+            other => panic!("{expected}: {other:?}"),
+        }
     }
     assert_eq!(app.report(&assignment.match_id), None);
     assert_eq!(
@@ -310,6 +310,52 @@ async fn a_server_the_app_took_out_is_gone() {
     ));
     assert!(matches!(server.shutdown().await, Err(Error::Gone)));
     let (status, code, _) = refused(server.report(&assignment).place("7", 1).await);
+    assert_eq!((status, code.as_str()), (409, "match_ended"));
+}
+
+#[tokio::test]
+async fn a_server_whose_key_is_revoked_drains_and_shuts_down_with_its_last_match() {
+    let (server, app) = GameServer::fake();
+    let first = app.assign(Assignment::new(["7"]));
+    let second = app.assign(Assignment::new(["9"]));
+    for assignment in [&first, &second] {
+        assert_eq!(
+            server.next_assignment().await.unwrap().as_ref(),
+            Some(assignment)
+        );
+    }
+
+    app.drain();
+    timeout(Duration::from_secs(1), async {
+        while server.state() != ServerState::Draining {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .expect("draining on the next heartbeat");
+    server
+        .verify_join(&app.join_token(&second.match_id, "9"))
+        .await
+        .unwrap();
+    server.report(&first).place("7", 1).await.unwrap();
+    assert_eq!(server.state(), ServerState::Draining, "a match to go");
+    server.report(&second).place("9", 1).await.unwrap();
+    assert_eq!(server.state(), ServerState::Shutdown);
+    assert_eq!(server.next_assignment().await.unwrap(), None);
+    tokio::time::sleep(Duration::from_millis(30)).await;
+    assert_eq!(server.state(), ServerState::Shutdown, "as the app has it");
+
+    // A server with no match shuts down at once; `drain_now` hands its matches back.
+    let (idle, idle_app) = GameServer::fake();
+    idle_app.drain();
+    assert_eq!(idle.next_assignment().await.unwrap(), None);
+    let (busy, busy_app) = GameServer::fake();
+    let abandoned = busy_app.assign(Assignment::new(["7"]));
+    assert!(busy.next_assignment().await.unwrap().is_some());
+    busy_app.drain_now();
+    assert_eq!(busy.next_assignment().await.unwrap(), None);
+    assert_eq!(busy.state(), ServerState::Shutdown);
+    let (status, code, _) = refused(busy.report(&abandoned).place("7", 1).await);
     assert_eq!((status, code.as_str()), (409, "match_ended"));
 }
 

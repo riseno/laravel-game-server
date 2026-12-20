@@ -16,9 +16,7 @@ use laravel_game_server_client::protocol::{Data, Registered};
 use serde_json::{Value, json};
 
 async fn allocate(cluster: &Cluster, request: AllocationRequest) -> laravel::Result<Allocation> {
-    cluster
-        .on(0, async move || GameServers::allocate(request).await)
-        .await
+    cluster.on(0, async move || request.await).await
 }
 
 /// A server registered with `key` and `body` over HTTP, and ready unless it's `registering`.
@@ -145,7 +143,7 @@ async fn a_revoked_keys_servers_drain_and_take_no_new_match() {
         .await
         .assert_successful()
         .assert_error_output_contains(&format!(
-            "Fleet key {id} for eu-ranked is revoked: 1 of its servers shut down, and 1 of their matches were abandoned."
+            "Fleet key {id} for eu-ranked is revoked: 1 of its servers shut down, and 1 of their matches was abandoned."
         ));
 }
 
@@ -395,9 +393,7 @@ mod organizations {
             .scope(async || {
                 (
                     FleetKey::issue("eu-ranked").await.unwrap_err(),
-                    GameServers::allocate(AllocationRequest::new("eu").players([7]))
-                        .await
-                        .unwrap_err(),
+                    GameServers::allocate("eu").players([7]).await.unwrap_err(),
                 )
             })
             .await;
@@ -415,7 +411,7 @@ mod organizations {
         let refused = cluster
             .on(0, async || {
                 organization(1, "Bow")
-                    .execute(|| GameServers::allocate(AllocationRequest::new("eu").players([7])))
+                    .execute(|| GameServers::allocate("eu").players([7]))
                     .await
                     .unwrap_err()
             })

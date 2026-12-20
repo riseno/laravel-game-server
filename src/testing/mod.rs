@@ -3,5 +3,5 @@
 mod servers;
 mod sweeper;
 
-pub use servers::{TestServer, ready_server};
+pub use servers::{PendingTestServer, TestServer, ready_server};
 pub use sweeper::sweep;

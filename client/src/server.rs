@@ -6,11 +6,19 @@ use std::fmt;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError, Weak};
 use std::time::{Duration, SystemTime};
 
-use reqwest::{Response, StatusCode, Url};
+use http_body_util::{BodyExt, Full};
+use hyper::body::Bytes;
+use hyper::header::{AUTHORIZATION, CONTENT_TYPE};
+use hyper::{Method, Request, StatusCode};
+use hyper_rustls::{HttpsConnector, HttpsConnectorBuilder};
+use hyper_util::client::legacy::connect::HttpConnector;
+use hyper_util::rt::TokioExecutor;
 use rustls_platform_verifier::BuilderVerifierExt;
+use serde::Serialize;
 use serde::de::DeserializeOwned;
 use tokio::sync::Notify;
 use tokio::time::{Instant, MissedTickBehavior};
+use url::Url;
 
 use crate::protocol::{
     Assignment, Data, ErrorBody, Registered, ReportRequest, Reported, ServerState, ServerStatus,
@@ -87,17 +95,21 @@ pub(crate) enum Call {
 
 /// How the server reaches the app: over HTTP, or in memory to the fake.
 pub(crate) enum Transport {
-    Http(Http),
+    /// Boxed: hyper's client is large, and the fake's handle small.
+    Http(Box<Http>),
     Fake(FakeApp),
 }
 
 /// The app's API, with the server's token.
 pub(crate) struct Http {
-    client: reqwest::Client,
+    client: Client,
     api_url: Url,
     id: String,
     token: String,
 }
+
+/// HTTP/1.1, and HTTPS on rustls.
+type Client = hyper_util::client::legacy::Client<HttpsConnector<HttpConnector>, Full<Bytes>>;
 
 impl GameServer {
     /// Register with the app as a server of the fleet key's fleet, then send heartbeats in the
@@ -128,13 +140,16 @@ impl GameServer {
     pub async fn register(registration: Registration) -> Result<Self, Error> {
         let (api_url, body) = registration.check()?;
         let client = client()?;
-        let response = client
-            .post(path(&api_url, &["servers"]))
-            .bearer_auth(&registration.fleet_key)
-            .json(&body)
-            .send()
-            .await?;
-        let registered: Registered = read(response).await?;
+        let url = path(&api_url, &["servers"]);
+        let (status, answer) = send(
+            &client,
+            Method::POST,
+            &url,
+            &registration.fleet_key,
+            Some(&body),
+        )
+        .await?;
+        let registered: Registered = read(&url, status, &answer)?;
         let every = Duration::from_secs(registered.heartbeat_seconds.max(1).into());
         let http = Http {
             client,
@@ -146,7 +161,7 @@ impl GameServer {
             registered.id,
             registered.signing_secret,
             registered.state,
-            Transport::Http(http),
+            Transport::Http(Box::new(http)),
             every,
         ))
     }
@@ -520,24 +535,15 @@ impl Http {
     /// state the refusal names.
     async fn status(&self, call: Call) -> Result<ServerStatus, Error> {
         let server = |route: &str| path(&self.api_url, &["servers", &self.id, route]);
-        let request = match call {
-            Call::Ready => self
-                .client
-                .post(server("ready"))
-                .json(&serde_json::json!({})),
-            Call::Heartbeat => self
-                .client
-                .post(server("heartbeat"))
-                .json(&serde_json::json!({})),
-            Call::Deregister => self
-                .client
-                .delete(path(&self.api_url, &["servers", &self.id])),
+        let (method, url) = match call {
+            Call::Ready => (Method::POST, server("ready")),
+            Call::Heartbeat => (Method::POST, server("heartbeat")),
+            Call::Deregister => (Method::DELETE, path(&self.api_url, &["servers", &self.id])),
         };
-        let response = request.bearer_auth(&self.token).send().await?;
-        if response.status() == StatusCode::GONE {
-            let state = response
-                .json::<ErrorBody>()
-                .await
+        let body = (method == Method::POST).then(|| serde_json::json!({}));
+        let (status, answer) = send(&self.client, method, &url, &self.token, body.as_ref()).await?;
+        if status == StatusCode::GONE {
+            let state = serde_json::from_slice::<ErrorBody>(&answer)
                 .ok()
                 .and_then(|body| body.fields.get("state").cloned())
                 .and_then(|state| serde_json::from_value(state).ok())
@@ -547,24 +553,20 @@ impl Http {
                 matches: Vec::new(),
             });
         }
-        read(response).await
+        read(&url, status, &answer)
     }
 
     async fn report(&self, match_id: &str, report: &ReportRequest) -> Result<Reported, Error> {
-        let response = self
-            .client
-            .post(path(&self.api_url, &["matches", match_id, "result"]))
-            .bearer_auth(&self.token)
-            .json(report)
-            .send()
-            .await?;
-        read(response).await
+        let url = path(&self.api_url, &["matches", match_id, "result"]);
+        let (status, answer) =
+            send(&self.client, Method::POST, &url, &self.token, Some(report)).await?;
+        read(&url, status, &answer)
     }
 }
 
-/// The HTTP client: rustls on the crate's provider and the platform's roots, given to reqwest
-/// rather than installed for the whole process, where the game may install its own.
-fn client() -> Result<reqwest::Client, Error> {
+/// The HTTP client: rustls on the crate's provider and the platform's roots, given to this
+/// connector rather than installed for the whole process, where the game may install its own.
+fn client() -> Result<Client, Error> {
     let tls = rustls::ClientConfig::builder_with_provider(Arc::new(provider()))
         .with_safe_default_protocol_versions()
         .and_then(BuilderVerifierExt::with_platform_verifier)
@@ -574,10 +576,64 @@ fn client() -> Result<reqwest::Client, Error> {
             ))
         })?
         .with_no_client_auth();
-    Ok(reqwest::Client::builder()
-        .tls_backend_preconfigured(tls)
-        .timeout(TIMEOUT)
-        .build()?)
+    let connector = HttpsConnectorBuilder::new()
+        .with_tls_config(tls)
+        .https_or_http()
+        .enable_http1()
+        .build();
+    Ok(hyper_util::client::legacy::Client::builder(TokioExecutor::new()).build(connector))
+}
+
+/// Send `method` to `url` with `token` as the bearer token and `body` as JSON, and get the answer's
+/// status and body, within `TIMEOUT`. No redirect is followed, so the token goes nowhere else.
+async fn send(
+    client: &Client,
+    method: Method,
+    url: &Url,
+    token: &str,
+    body: Option<&impl Serialize>,
+) -> Result<(StatusCode, Bytes), Error> {
+    let failed = |message: String| Error::Http {
+        url: url.to_string(),
+        status: None,
+        message,
+    };
+    let mut request = Request::builder()
+        .method(method)
+        .uri(url.as_str())
+        .header(AUTHORIZATION, format!("Bearer {token}"));
+    let mut json = Vec::new();
+    if let Some(body) = body {
+        request = request.header(CONTENT_TYPE, "application/json");
+        json = serde_json::to_vec(body).map_err(|error| failed(error.to_string()))?;
+    }
+    let request = request
+        .body(Full::new(Bytes::from(json)))
+        .map_err(|error| failed(chain(&error)))?;
+    let exchange = async {
+        let answer = client
+            .request(request)
+            .await
+            .map_err(|error| failed(chain(&error)))?;
+        let status = answer.status();
+        let body = answer
+            .into_body()
+            .collect()
+            .await
+            .map_err(|error| failed(chain(&error)))?;
+        Ok((status, body.to_bytes()))
+    };
+    tokio::time::timeout(TIMEOUT, exchange)
+        .await
+        .unwrap_or_else(|_| Err(failed(format!("no answer within {} s", TIMEOUT.as_secs()))))
+}
+
+/// `error` and its causes, on one line.
+fn chain(error: &(dyn std::error::Error + 'static)) -> String {
+    std::iter::successors(Some(error), |error| error.source())
+        .map(ToString::to_string)
+        .collect::<Vec<_>>()
+        .join(": ")
 }
 
 /// aws-lc-rs, rustls's default, unless only the `ring` feature is on.
@@ -608,22 +664,29 @@ fn path(api_url: &Url, segments: &[&str]) -> Url {
 
 /// The answer's data, or the refusal it is: [`Error::Refused`] with the app's JSON body,
 /// [`Error::Gone`] for a `410`, or [`Error::Http`] for an answer that isn't the app's.
-async fn read<T: DeserializeOwned>(response: Response) -> Result<T, Error> {
-    let status = response.status();
+fn read<T: DeserializeOwned>(url: &Url, status: StatusCode, body: &[u8]) -> Result<T, Error> {
+    let not_the_app = |message: String| Error::Http {
+        url: url.to_string(),
+        status: Some(status.as_u16()),
+        message,
+    };
     if status.is_success() {
-        return Ok(response.json::<Data<T>>().await?.data);
+        return serde_json::from_slice::<Data<T>>(body)
+            .map(|answer| answer.data)
+            .map_err(|error| not_the_app(format!("its body isn't the app's answer: {error}")));
     }
     if status == StatusCode::GONE {
         return Err(Error::Gone);
     }
-    let unreadable = response.error_for_status_ref().err();
-    match response.json::<ErrorBody>().await {
+    match serde_json::from_slice::<ErrorBody>(body) {
         Ok(body) => Err(Error::Refused {
             status: status.as_u16(),
             code: body.error,
             message: body.message,
         }),
-        Err(error) => Err(Error::Http(unreadable.unwrap_or(error))),
+        Err(_) => Err(not_the_app(
+            status.canonical_reason().unwrap_or("no reason").to_owned(),
+        )),
     }
 }
 
@@ -643,7 +706,7 @@ mod tests {
             "01K7XRWX0E4CMFRGZ8F5T0XFJN".into(),
             "the-signing-secret".into(),
             ServerState::Registering,
-            Transport::Http(http),
+            Transport::Http(Box::new(http)),
             Duration::from_secs(3_600),
         );
         let assignment = Assignment {

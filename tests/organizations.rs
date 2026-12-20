@@ -160,10 +160,32 @@ async fn a_key_is_the_organization_the_command_names_and_none_is_issued_outside_
         ServerState::Registering
     );
 
+    // By its slug too, as laravel-organization names organizations.
     cluster
         .app()
-        .command("game-server:fleet-key eu-ranked --organization 999")
+        .command(&format!(
+            "game-server:fleet-key eu-ranked --revoke {key_id} --organization bow"
+        ))
         .await
-        .assert_failed()
-        .assert_error_output_contains("No organization has the id 999");
+        .assert_successful()
+        .assert_error_output_contains(&format!("Fleet key {key_id} for eu-ranked is revoked"));
+    cluster
+        .app()
+        .command("game-server:fleet-key eu-ranked --list --organization bow")
+        .await
+        .assert_successful()
+        .assert_output_contains(key_id);
+
+    for unknown in ["999", "nowhere"] {
+        cluster
+            .app()
+            .command(&format!(
+                "game-server:fleet-key eu-ranked --organization {unknown}"
+            ))
+            .await
+            .assert_failed()
+            .assert_error_output_contains(&format!(
+                "No organization has the slug or id \"{unknown}\""
+            ));
+    }
 }
