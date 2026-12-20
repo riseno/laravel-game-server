@@ -74,9 +74,9 @@ pub enum Error {
         labels: BTreeMap<String, String>,
     },
 
-    /// The allocation key was used for a match that has ended.
+    /// The allocation key was used for a match that has ended, or for other players.
     #[error(
-        "The allocation key {allocation_key:?} was used for match {match_id}, which is {state}: give a new key for a new match"
+        "The allocation key {allocation_key:?} was used for match {match_id}, which is {state}: a retry with it gets that match again only with the same players while it's allocated, so give a new key for a new match"
     )]
     #[status(409)]
     AllocationKeyUsed {
@@ -174,7 +174,7 @@ impl Error {
             Self::NoServerReady { .. } => {
                 "No game server is free right now: try again in a moment."
             }
-            Self::AllocationKeyUsed { .. } => "That match has ended.",
+            Self::AllocationKeyUsed { .. } => "That allocation key was used already.",
             Self::UnknownMatch { .. } => "That match isn't on this server.",
             Self::MatchEnded { .. } => "That match has ended.",
             Self::Invalid { reason, .. } => return reason.clone(),

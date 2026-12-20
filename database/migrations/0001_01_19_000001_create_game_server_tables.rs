@@ -25,6 +25,8 @@ pub async fn migrate(tx: &mut Transaction<'_>) -> laravel::Result<()> {
             table.ulid("id").primary();
             table.big_integer("organization_id").default(0);
             table.string("fleet").length(64);
+            // The key it registered with: revoking the key drains its servers.
+            table.ulid("fleet_key_id");
             table.string("region").length(64);
             table.string("address").length(253);
             table.json("ports");
@@ -50,6 +52,9 @@ pub async fn migrate(tx: &mut Transaction<'_>) -> laravel::Result<()> {
                 .index(["state", "healthy_until"])
                 .name("game_servers_sweep_index");
             table.index(["ended_at"]).name("game_servers_prune_index");
+            table
+                .index(["fleet_key_id", "state"])
+                .name("game_servers_fleet_key_index");
         })
         .await?;
     // A server's labels, its fleet's and its own, one row each, so allocation matches them with
@@ -106,6 +111,24 @@ pub async fn migrate(tx: &mut Transaction<'_>) -> laravel::Result<()> {
             table.json("scores");
             table.json("stats");
             table.timestamps();
+        })
+        .await?;
+    // The end of each match, `MatchCompleted` or `MatchAbandoned`, written in the transaction that
+    // ended it and published after, at least once: a match ends once, so one row a match.
+    tx.schema()
+        .create("game_server_outbox", |table| {
+            table.id();
+            table.ulid("match_id").unique();
+            table.string("name").length(64);
+            table.long_text("payload");
+            table.big_integer("attempts").default(0);
+            table.timestamp("locked_until").nullable();
+            table.timestamp("published_at").nullable();
+            table.text("last_error").nullable();
+            table.timestamp("created_at");
+            table
+                .index(["published_at", "id"])
+                .name("game_server_outbox_publish_index");
         })
         .await
 }

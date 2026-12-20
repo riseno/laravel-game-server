@@ -58,14 +58,15 @@ impl GameServers {
     /// ```
     ///
     /// With the `organization` feature, only the current organization's servers, and the match
-    /// is that organization's: outside one, organization `0`'s.
+    /// is that organization's; with none current, it's refused.
     ///
     /// # Errors
     ///
     /// [`Error::NoServerReady`] when no server has a free slot, and nothing is written: try again
-    /// in a moment. [`Error::AllocationKeyUsed`] for the key of a match that ended,
-    /// [`Error::UnknownFleet`] for a fleet that isn't defined, and [`Error::Invalid`] for a
-    /// request that can't be a match, saying what to fix.
+    /// in a moment. [`Error::AllocationKeyUsed`] for the key of a match that ended or of other
+    /// players, [`Error::UnknownFleet`] for a fleet that isn't defined, [`Error::Invalid`] for a
+    /// request that can't be a match, saying what to fix, and, with the `organization` feature,
+    /// [`Error::Config`] when no organization is current.
     pub async fn allocate(request: AllocationRequest) -> laravel::Result<Allocation> {
         let (players, teams) = request.check()?;
         if let Some(fleet) = &request.fleet {
@@ -83,7 +84,7 @@ impl GameServers {
                 .into());
             }
         }
-        let organization_id = current_organization();
+        let organization_id = current_organization("GameServers::allocate(..)")?;
         let now = laravel::now().timestamp();
         let placing = Placing {
             request: &request,
@@ -151,7 +152,9 @@ impl Placing<'_> {
         Ok((match_id, self.players.to_vec(), server))
     }
 
-    /// The match the allocation key `key` was used for, if it's still on its server.
+    /// The match the allocation key `key` was used for, if it's still on its server and its
+    /// players are this request's: a key is one match's, so another caller's players can't get
+    /// its join tokens.
     async fn again(self, key: &str) -> laravel::Result<(Ulid, Vec<String>, GameServer)> {
         let first = GameMatch::query()
             .filter(
@@ -162,7 +165,8 @@ impl Placing<'_> {
             .first()
             .await?
             .ok_or_else(|| laravel::Error::msg("the allocation key's match is gone"))?;
-        if first.state != MatchState::Allocated {
+        let players: BTreeSet<&String> = self.players.iter().collect();
+        if first.state != MatchState::Allocated || players != first.players.iter().collect() {
             return Err(Error::AllocationKeyUsed {
                 allocation_key: key.to_owned(),
                 match_id: first.id.to_string(),
@@ -364,7 +368,7 @@ impl AllocationRequest {
     }
 
     /// The caller's key for the match, such as its matchmaking ticket: 1 to 128 characters. A
-    /// retry with it returns the same match, while the match lasts.
+    /// retry with it and the same players returns the same match, while the match lasts.
     ///
     /// ```
     /// let request = laravel_game_server::AllocationRequest::new("eu").allocation_key("ticket-81");
@@ -375,7 +379,8 @@ impl AllocationRequest {
     }
 
     /// The match's players, by the app's ids for them, such as user ids: 1 to 64 characters
-    /// each. A player given twice, here or in a [`team`](Self::team), plays once.
+    /// each, with no space at either end. A player given twice, here or in a
+    /// [`team`](Self::team), plays once.
     ///
     /// ```
     /// let players: Vec<u64> = vec![7, 9];
@@ -476,11 +481,16 @@ impl AllocationRequest {
             .filter(|player| seen.insert(player.as_str()))
             .cloned()
             .collect();
-        if let Some(player) = players.iter().find(|player| !is_text(player, 64)) {
+        // Laravel's input middleware trims a result's strings, so an id with a space at either
+        // end could never be placed.
+        if let Some(player) = players
+            .iter()
+            .find(|player| !is_text(player, 64) || player.trim() != player.as_str())
+        {
             return Err(Error::invalid(
                 "That player's id isn't valid.",
                 format!(
-                    "AllocationRequest has the player {player:?}: give ids of 1 to 64 characters with no control character, such as a user id"
+                    "AllocationRequest has the player {player:?}: give ids of 1 to 64 characters with no control character and no space at either end, such as a user id"
                 ),
             ));
         }

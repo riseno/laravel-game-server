@@ -226,6 +226,15 @@ impl Fleets {
             })
     }
 
+    /// The fleet that sets the label `key`, the first by name if several do.
+    pub(crate) fn setting(&self, key: &str) -> Option<&Fleet> {
+        self.0
+            .values()
+            .filter(|fleet| fleet.labels.contains_key(key))
+            .min_by(|a, b| a.name.cmp(&b.name))
+            .map(AsRef::as_ref)
+    }
+
     /// The error that names the fleet that can't work, if any: `fleets` are the provider's, in its
     /// order, as two of one name are one here.
     pub(crate) fn check(fleets: &[Fleet]) -> Result<(), Error> {

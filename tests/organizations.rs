@@ -1,55 +1,25 @@
 //! With laravel-organization's guard on, as an app with its `OrganizationServiceProvider` has it:
 //! a fleet key belongs to the organization it was issued in, and a server registered with it acts
-//! only in that organization, whatever its body says.
+//! only in that organization, whatever its body says. No key is issued outside an organization.
 
 #![cfg(feature = "organization")]
 
 mod common;
 
-use common::{application, cluster_with, fleets, organization, registration};
-use laravel::auth::{Authenticatable, RememberToken};
+use common::{User, cluster, organization, registration};
 use laravel::hash::PasswordHash;
-use laravel::model::{create, model};
+use laravel::model::create;
 use laravel::testing::prelude::*;
-use laravel::time::Timestamp;
 use laravel_game_server::prelude::*;
 use laravel_game_server_client::protocol::{Data, Registered};
+use laravel_organization::Organization;
 use laravel_organization::prelude::*;
-use laravel_organization::{Organization, OrganizationServiceProvider};
 use serde_json::json;
-
-#[model]
-#[derive(Authenticatable)]
-pub struct User {
-    pub id: u64,
-    pub name: String,
-    pub email: String,
-    #[serde(skip)]
-    pub password: PasswordHash,
-    #[serde(skip)]
-    pub remember_token: Option<RememberToken>,
-    pub created_at: Timestamp,
-    pub updated_at: Timestamp,
-}
-
-impl HasOrganizations for User {}
-
-async fn organizations() -> common::Cluster {
-    cluster_with(1, |url, _| {
-        application(url)
-            .with_env("ORGANIZATION_PROJECTS", "false")
-            .with_providers(|providers| {
-                providers.add(OrganizationServiceProvider::<User>::new());
-                providers.add(fleets());
-            })
-    })
-    .await
-}
 
 #[tokio::test]
 async fn a_server_belongs_to_its_keys_organization_whatever_it_sends() {
     let (bow, leith) = (organization(1, "Bow"), organization(2, "Leith"));
-    let cluster = organizations().await;
+    let cluster = cluster(1).await;
     let key = cluster
         .on(0, async || {
             bow.execute(|| async { Ok(FleetKey::issue("eu-ranked").await?.plain_text) })
@@ -84,8 +54,10 @@ async fn a_server_belongs_to_its_keys_organization_whatever_it_sends() {
         .await
         .assert_ok();
 
+    // As an app's own code reads them, with the guard.
     cluster
-        .on(0, async || {
+        .app()
+        .scope(async || {
             let bows = bow.execute(|| GameServer::scoped().get()).await.unwrap();
             assert_eq!(bows.len(), 1);
             assert_eq!(bows[0].state, ServerState::Ready);
@@ -105,13 +77,23 @@ async fn a_server_belongs_to_its_keys_organization_whatever_it_sends() {
 }
 
 #[tokio::test]
-async fn a_key_issued_outside_an_organization_registers_servers_of_none() {
-    let cluster = organizations().await;
-    let outside = cluster.register("eu-ranked").await;
+async fn a_key_is_the_organization_the_command_names_and_none_is_issued_outside_one() {
+    let cluster = cluster(1).await;
+    // The command needs --organization, and code needs an organization current.
+    cluster
+        .app()
+        .command("game-server:fleet-key eu-ranked")
+        .await
+        .assert_failed()
+        .assert_error_output_contains("--organization");
+    let outside = cluster
+        .app()
+        .scope(async || FleetKey::issue("eu-ranked").await.unwrap_err())
+        .await;
+    assert_eq!(common::error(&outside).code(), "game_server_misconfigured");
     assert_eq!(
-        cluster.server(&outside).await.organization_id,
-        0,
-        "organization 0, as without the feature"
+        outside.to_string(),
+        "FleetKey::issue(..) ran with no organization current: run it inside organization.execute(..), or on a route behind laravel-organization's IdentifyOrganization"
     );
 
     let organization_id = cluster
@@ -160,6 +142,22 @@ async fn a_key_issued_outside_an_organization_registers_servers_of_none() {
     assert_eq!(
         cluster.server(&registered).await.organization_id,
         organization_id
+    );
+
+    // Another organization can't revoke it.
+    let (key_id, _) = plain_text.split_once('|').unwrap();
+    cluster
+        .app()
+        .command(&format!(
+            "game-server:fleet-key eu-ranked --revoke {key_id} --organization {}",
+            common::ORGANIZATION
+        ))
+        .await
+        .assert_failed()
+        .assert_error_output_contains("No key of the fleet");
+    assert_eq!(
+        cluster.server(&registered).await.state,
+        ServerState::Registering
     );
 
     cluster

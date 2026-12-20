@@ -11,7 +11,8 @@ laravel::db::migrations!(pub(crate) fn migrations = "database/migrations");
 
 /// Registers the game servers: the `game_*` and `match_results` migrations, the fleets, the
 /// match servers' routes under `GAME_SERVER_PATH`, `game-server:fleet-key`, the sweeper every
-/// five seconds and the prune daily, each on one server; and renders the crate's refusals as
+/// five seconds and the prune daily, each on one server, and the `game-server:outbox` tick that
+/// sends out the events a crash or a failing listener left; and renders the crate's refusals as
 /// JSON. Booting fails, with an error that names what to fix, for a fleet that can't work and a
 /// setting out of range.
 ///
@@ -81,6 +82,7 @@ impl ServiceProvider for GameServerServiceProvider {
                 .then(|| (status, Json(refusal.body())).into_response())
         });
         crate::console::register(app);
+        crate::events::outbox::register(app);
         crate::http::register(app);
     }
 
@@ -97,9 +99,9 @@ impl ServiceProvider for GameServerServiceProvider {
 /// | --- | --- | --- |
 /// | `GAME_SERVER_PATH` | `/game` | Where the match servers' routes are |
 /// | `GAME_SERVER_JOIN_TOKEN_TTL_SECONDS` | `300` | How long a join token is good for: 30 to 86,400 |
-/// | `GAME_SERVER_REGISTRATIONS_PER_MINUTE` | `120` | Registrations each client IP may make a minute: 1 or more |
+/// | `GAME_SERVER_REGISTRATIONS_PER_MINUTE` | `120` | Registrations each fleet key may make a minute: 1 or more |
 /// | `GAME_SERVER_REQUESTS_PER_MINUTE` | `600` | Requests each registered server may make a minute, on all its routes: 1 or more |
-/// | `GAME_SERVER_PRUNE_AFTER_DAYS` | `7` | How long `game-server:prune` keeps a server that ended: 1 to 3,650 |
+/// | `GAME_SERVER_PRUNE_AFTER_DAYS` | `7` | How long `game-server:prune` keeps a server that ended, and an event published: 1 to 3,650 |
 ///
 /// Boot refuses a setting out of range.
 ///
@@ -123,7 +125,7 @@ pub struct GameServerConfig {
     /// How long a join token is good for.
     #[env("GAME_SERVER_JOIN_TOKEN_TTL_SECONDS", seconds, default = 300)]
     pub join_token_ttl: ExactDuration,
-    /// Registrations each client IP may make a minute.
+    /// Registrations each fleet key may make a minute.
     #[env("GAME_SERVER_REGISTRATIONS_PER_MINUTE", default = 120)]
     pub registrations_per_minute: u32,
     /// Requests each registered server may make a minute, on all its routes.

@@ -5,7 +5,10 @@ mod common;
 
 use std::collections::BTreeMap;
 
-use common::{Cluster, application, cluster, cluster_with, error, fleets, registration};
+use common::{
+    Cluster, ORGANIZATION, application, cluster, cluster_with, error, fleets, in_organization,
+    organization_flag, registration,
+};
 use laravel::auth::{Authenticate, Authenticated};
 use laravel::db::{self, col, values};
 use laravel::str::Ulid;
@@ -75,7 +78,7 @@ async fn a_server_registers_with_a_fleet_key_and_gets_its_credentials_once() {
     assert_eq!(secret.len(), 48);
     assert!(!format!("{issued:?}").contains(secret), "Debug hides it");
     assert_eq!(issued.key.fleet, "eu-ranked");
-    assert_eq!(issued.key.organization_id, 0);
+    assert_eq!(issued.key.organization_id, ORGANIZATION);
     let stored: String = cluster
         .on(0, async || {
             db::table("game_fleet_keys")
@@ -322,7 +325,7 @@ async fn a_registration_the_app_cant_take_is_a_422_in_json_whatever_it_accepts()
 }
 
 #[tokio::test]
-async fn registrations_are_limited_per_client_ip_across_app_servers() {
+async fn registrations_are_limited_per_fleet_key_across_app_servers() {
     let cluster = cluster_with(2, |url, _| {
         application(url)
             .with_env("GAME_SERVER_REGISTRATIONS_PER_MINUTE", "3")
@@ -347,13 +350,23 @@ async fn registrations_are_limited_per_client_ip_across_app_servers() {
         .await;
     refused.assert_too_many_requests();
     assert!(refused.json()["message"].is_string(), "JSON");
-    // Counted before the key: a wrong key uses up the minute too.
+    // Counted once the key is checked: a wrong key spends no one's minute, and another key has
+    // its own.
+    for _ in 0..4 {
+        cluster.apps[0]
+            .post("/game/servers")
+            .token("wrong")
+            .json(registration())
+            .await
+            .assert_unauthorized();
+    }
+    let other = cluster.fleet_key("eu-ranked").await;
     cluster.apps[0]
         .post("/game/servers")
-        .token("wrong")
+        .token(&other)
         .json(registration())
         .await
-        .assert_too_many_requests();
+        .assert_created();
 }
 
 #[tokio::test]
@@ -584,9 +597,10 @@ async fn many_servers_register_and_beat_at_once_on_several_app_servers() {
 #[tokio::test]
 async fn the_fleet_key_command_shows_a_key_once_and_revokes_one() {
     let cluster = cluster(1).await;
+    let flag = organization_flag();
     let output = cluster
         .app()
-        .command("game-server:fleet-key eu-ranked")
+        .command(&format!("game-server:fleet-key eu-ranked{flag}"))
         .await;
     output.assert_successful();
     let printed = output.error_output();
@@ -603,22 +617,29 @@ async fn the_fleet_key_command_shows_a_key_once_and_revokes_one() {
     let (id, _) = plain_text.split_once('|').unwrap();
     cluster
         .app()
-        .command(&format!("game-server:fleet-key eu-ranked --revoke {id}"))
+        .command(&format!("game-server:fleet-key eu-ranked --revoke {id}{flag}"))
         .await
         .assert_successful()
-        .assert_error_output_contains("is revoked");
+        .assert_error_output_contains(&format!("Fleet key {id} for eu-ranked is revoked: 1 of its servers shut down, and 0 drain: they take no new match and shut down when their matches end."));
     register(&cluster, &plain_text, registration())
         .await
         .assert_unauthorized();
     cluster
         .app()
-        .command(&format!("game-server:fleet-key eu-casual --revoke {id}"))
+        .command(&format!(
+            "game-server:fleet-key eu-casual --revoke {id}{flag}"
+        ))
         .await
         .assert_failed()
         .assert_error_output_contains("No key of the fleet \"eu-casual\"");
     cluster
         .app()
-        .command("game-server:fleet-key nowhere")
+        .command("game-server:fleet-key eu-ranked --now")
+        .await
+        .assert_failed();
+    cluster
+        .app()
+        .command(&format!("game-server:fleet-key nowhere{flag}"))
         .await
         .assert_failed()
         .assert_error_output_contains("No fleet is named \"nowhere\"");
@@ -642,7 +663,9 @@ async fn a_key_of_a_fleet_no_longer_defined_registers_nothing() {
         .assert_not_found()
         .assert_exact_json(json!({ "message": "We can't find that fleet.", "error": "unknown_fleet", "fleet": "eu-ranked" }));
     let unknown = app
-        .scope(async || FleetKey::issue("eu-ranked").await.unwrap_err())
+        .scope(async || {
+            in_organization(async || FleetKey::issue("eu-ranked").await.unwrap_err()).await
+        })
         .await;
     assert!(
         error(&unknown)

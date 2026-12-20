@@ -11,7 +11,7 @@ use laravel::db::{self, col, values};
 use laravel::event::{Event, EventFake};
 use laravel::str::Ulid;
 use laravel::testing::prelude::*;
-use laravel::time::Timestamp;
+use laravel::time::{Timestamp, ToSpan};
 use laravel_game_server::prelude::*;
 use laravel_game_server::testing;
 use laravel_game_server_client::protocol::Registered;
@@ -291,10 +291,10 @@ async fn a_result_and_a_sweep_at_once_end_a_match_once() {
 }
 
 #[tokio::test]
-async fn a_listener_that_fails_doesnt_keep_the_other_matches_from_being_handed_back() {
+async fn a_listener_that_fails_hears_its_event_again_and_doesnt_keep_the_others_from_theirs() {
     let seen: Arc<Mutex<Vec<Ulid>>> = Arc::default();
     let listened = seen.clone();
-    let cluster = cluster_with(1, move |url, _| {
+    let cluster = cluster_with(2, move |url, _| {
         let seen = listened.clone();
         application(url)
             .with_providers(|providers| {
@@ -321,21 +321,46 @@ async fn a_listener_that_fails_doesnt_keep_the_other_matches_from_being_handed_b
     cluster.travel_to("2026-12-19T10:00:01Z");
     let (second, third_match) = busy(&cluster, "eu-casual").await;
 
+    // The sweep is done when it commits: the failure is the listener's, kept on its event.
     cluster.travel_to("2026-12-19T10:00:20Z");
     cluster
         .app()
         .command("game-server:sweep")
         .await
-        .assert_failed()
-        .assert_error_output_contains("the matchmaking queue is down");
-    let mut seen = seen.lock().unwrap().clone();
-    seen.sort();
+        .assert_successful();
+    let heard = seen.lock().unwrap().clone();
     let mut every = vec![first_match, second_match, third_match];
     every.sort();
-    assert_eq!(seen, every, "each handed back once, the failure aside");
+    let mut once = heard.clone();
+    once.sort();
+    assert_eq!(once, every, "each handed back once, the failure among them");
     for server in [&first, &second] {
         assert_eq!(cluster.server(server).await.state, ServerState::Unhealthy);
     }
+    let failed = heard[0];
+    let error: Option<String> = cluster
+        .on(0, async || {
+            db::table("game_server_outbox")
+                .filter(col("match_id").eq(failed))
+                .value("last_error")
+                .await
+                .unwrap()
+        })
+        .await;
+    assert_eq!(error.as_deref(), Some("the matchmaking queue is down"));
+
+    // Another app server's tick sends it again once the lease runs out, and only it.
+    cluster.apps[1].tick("game-server:outbox").await.unwrap();
+    assert_eq!(seen.lock().unwrap().len(), 3, "the lease holds it a minute");
+    for app in &cluster.apps {
+        app.travel(61.seconds());
+    }
+    cluster.apps[1].tick("game-server:outbox").await.unwrap();
+    cluster.apps[0].tick("game-server:outbox").await.unwrap();
+    assert_eq!(
+        *seen.lock().unwrap(),
+        [heard.clone(), vec![failed]].concat()
+    );
 }
 
 /// `n` servers of eu-ranked written straight to the table, each with a label, in `state`,
@@ -357,7 +382,7 @@ async fn insert_servers(
                 let servers: Vec<_> = few
                     .iter()
                     .map(|id| values! {
-                        id: *id, fleet: "eu-ranked", region: "eu", address: "203.0.113.7",
+                        id: *id, fleet: "eu-ranked", fleet_key_id: *id, region: "eu", address: "203.0.113.7",
                         ports: json!({ "game": 7777 }), labels: json!({ "mode": "ranked" }),
                         capacity: 1, state: state, token_hash: "", signing_secret: "",
                         last_heartbeat_at: healthy_until, healthy_until: healthy_until,
@@ -503,7 +528,9 @@ async fn the_prune_deletes_servers_that_ended_long_ago_and_their_labels_and_keep
         .command("game-server:prune")
         .await
         .assert_successful()
-        .assert_error_output_contains("Pruned 1003 servers that ended more than 7 days ago.");
+        .assert_error_output_contains(
+            "Pruned 1003 servers that ended and 1 events published more than 7 days ago.",
+        );
 
     let gone = [old, unhealthy, vec![reported.id.parse().unwrap()]].concat();
     assert_eq!(rows(&cluster, "game_servers", "id", &gone).await, 0);
@@ -543,35 +570,18 @@ async fn the_prune_deletes_servers_that_ended_long_ago_and_their_labels_and_keep
 mod organizations {
     use std::sync::{Arc, Mutex};
 
-    use laravel::auth::{Authenticatable, RememberToken};
     use laravel::event::Event;
     use laravel::hash::PasswordHash;
-    use laravel::model::{create, model};
+    use laravel::model::create;
     use laravel_game_server_client::protocol::Data;
-    use laravel_organization::prelude::*;
-    use laravel_organization::{Organization, OrganizationServiceProvider};
+    use laravel_organization::Organization;
 
     use super::*;
-    use crate::common::{application, cluster_with, fleets, registration};
+    use crate::common::{ORGANIZATION, User, application, cluster_with, fleets, registration};
 
-    #[model]
-    #[derive(Authenticatable)]
-    pub struct User {
-        pub id: u64,
-        pub name: String,
-        pub email: String,
-        #[serde(skip)]
-        pub password: PasswordHash,
-        #[serde(skip)]
-        pub remember_token: Option<RememberToken>,
-        pub created_at: Timestamp,
-        pub updated_at: Timestamp,
-    }
-
-    impl HasOrganizations for User {}
-
-    /// What each listener saw: the event, its match's organization, and the current one.
-    type Seen = Arc<Mutex<Vec<(&'static str, Ulid, i64, Option<i64>)>>>;
+    /// What each listener saw: the event, its match's organization, the current one, and whether
+    /// the guard refused its read without the scope.
+    type Seen = Arc<Mutex<Vec<(&'static str, Ulid, i64, Option<i64>, bool)>>>;
 
     /// A ready server registered with a key issued in `organization`.
     async fn server_of(cluster: &Cluster, organization: &Organization) -> Registered {
@@ -610,9 +620,7 @@ mod organizations {
         let cluster = cluster_with(1, move |url, _| {
             let (completed, abandoned) = (listened.clone(), listened.clone());
             application(url)
-                .with_env("ORGANIZATION_PROJECTS", "false")
                 .with_providers(|providers| {
-                    providers.add(OrganizationServiceProvider::<User>::new());
                     providers.add(fleets());
                 })
                 .with_events(move |events, _| {
@@ -620,12 +628,14 @@ mod organizations {
                         let seen = completed.clone();
                         async move {
                             let current = Organization::current().map(|current| current.id);
+                            let guarded = GameMatch::query().count().await.is_err();
                             let game_match = &event.game_match;
                             let row = (
                                 "completed",
                                 game_match.id,
                                 game_match.organization_id,
                                 current,
+                                guarded,
                             );
                             seen.lock().unwrap().push(row);
                         }
@@ -634,12 +644,14 @@ mod organizations {
                         let seen = abandoned.clone();
                         async move {
                             let current = Organization::current().map(|current| current.id);
+                            let guarded = GameMatch::query().count().await.is_err();
                             let game_match = &event.game_match;
                             let row = (
                                 "abandoned",
                                 game_match.id,
                                 game_match.organization_id,
                                 current,
+                                guarded,
                             );
                             seen.lock().unwrap().push(row);
                         }
@@ -678,9 +690,9 @@ mod organizations {
             server_of(&cluster, &leith).await,
             server_of(&cluster, &bow).await,
         );
-        let nobodys = cluster.ready("eu-ranked").await;
+        let tests = cluster.ready("eu-ranked").await;
         let mut matches = Vec::new();
-        for server in [&reports, &leaves, &misses, &nobodys] {
+        for server in [&reports, &leaves, &misses, &tests] {
             matches.push(cluster.assign(server, &["7"]).await);
         }
 
@@ -698,15 +710,25 @@ mod organizations {
             .await
             .assert_ok();
         cluster.travel_to("2026-12-19T10:00:16Z");
-        sweep(&cluster, 0).await;
+        cluster
+            .app()
+            .command("game-server:sweep")
+            .await
+            .assert_successful();
 
         let mut seen = seen.lock().unwrap().clone();
         seen.sort();
         let mut expected = vec![
-            ("completed", matches[0], bow.id, Some(bow.id)),
-            ("abandoned", matches[1], leith.id, Some(leith.id)),
-            ("abandoned", matches[2], bow.id, Some(bow.id)),
-            ("abandoned", matches[3], 0, None),
+            ("completed", matches[0], bow.id, Some(bow.id), true),
+            ("abandoned", matches[1], leith.id, Some(leith.id), true),
+            ("abandoned", matches[2], bow.id, Some(bow.id), true),
+            (
+                "abandoned",
+                matches[3],
+                ORGANIZATION,
+                Some(ORGANIZATION),
+                true,
+            ),
         ];
         expected.sort();
         assert_eq!(seen, expected);

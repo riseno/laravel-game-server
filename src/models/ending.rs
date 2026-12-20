@@ -1,19 +1,20 @@
 //! How a match ends, and a server with it: a result completes a match and frees its slot; a
 //! server that shuts down or stops beating abandons its matches. Each end is a conditional
 //! `UPDATE` in a transaction that locks the server's row first, as allocation's claim does, so it
-//! happens once on any number of app servers; its events fire after the commit, as the match's
-//! organization.
+//! happens once on any number of app servers; its events go to the outbox in that transaction and
+//! out after the commit.
 
 use laravel::db::{self, Condition, Json, col, values};
 use laravel::str::Ulid;
 use laravel::time::Timestamp;
 use laravel_game_server_client::protocol::{ReportRequest, Reported, ServerStatus};
 
+use crate::events::outbox;
 use crate::integrations::organization::unscoped;
 use crate::models::lifecycle::ATTEMPTS;
 use crate::{
     AbandonReason, Error, GameMatch, GameServer, MatchAbandoned, MatchCompleted, MatchResult,
-    MatchState, ServerState,
+    MatchState, Revoked, ServerState,
 };
 
 /// The most servers one sweep takes out: the next sweep, five seconds on, takes the rest.
@@ -41,17 +42,15 @@ pub(crate) async fn report(
     check(&game_match, &report)?;
     let now = laravel::now().timestamp();
     // Boxed: the transaction holds its body inline on the stack in debug builds.
-    let recorded = unscoped(db::transaction_with_attempts(ATTEMPTS, async |_| {
+    let ended = unscoped(db::transaction_with_attempts(ATTEMPTS, async |_| {
         Box::pin(record(server, &game_match, &report, now)).await
     }))
     .await?;
     let reported = Reported {
         match_id: id.to_string(),
-        recorded: recorded.is_some(),
+        recorded: ended.is_some(),
     };
-    if let Some((completed, abandoned)) = recorded {
-        dispatch(Some(completed), abandoned, AbandonReason::ServerShutdown).await?;
-    }
+    outbox::publish_now(&ended.unwrap_or_default()).await?;
     Ok(reported)
 }
 
@@ -66,14 +65,14 @@ fn check(game_match: &GameMatch, report: &ReportRequest) -> Result<(), Error> {
     })
 }
 
-/// The transaction of a report: the completed match and the matches abandoned with the server, or
-/// `None` when the match's result was in already.
+/// The transaction of a report: the matches it ended, the completed one first, or `None` when the
+/// match's result was in already.
 async fn record(
     server: &GameServer,
     game_match: &GameMatch,
     report: &ReportRequest,
     now: Timestamp,
-) -> laravel::Result<Option<(MatchCompleted, Vec<GameMatch>)>> {
+) -> laravel::Result<Option<Vec<Ulid>>> {
     lock(server.id).await?;
     // Unique on the match: a second report finds the first's row, and changes nothing.
     let inserted = db::table("match_results")
@@ -106,19 +105,6 @@ async fn record(
         }
         .into());
     }
-    let row = GameServer::query().filter(GameServer::id.eq(server.id));
-    row.update_values(values! { matches: col("matches") - 1 })
-        .await?;
-    row.filter(GameServer::state.eq(ServerState::Allocated) & GameServer::matches.eq(0))
-        .update_values(values! { state: ServerState::Ready })
-        .await?;
-    let abandoned = if report.then_shutdown {
-        end(server.id, ServerState::Shutdown, live(), now)
-            .await?
-            .unwrap_or_default()
-    } else {
-        Vec::new()
-    };
     let game_match = GameMatch::find(game_match.id)
         .await?
         .ok_or_else(|| laravel::Error::msg("the match's row is gone"))?;
@@ -127,7 +113,24 @@ async fn record(
         .first()
         .await?
         .ok_or_else(|| laravel::Error::msg("the match's result is gone"))?;
-    Ok(Some((MatchCompleted { game_match, result }, abandoned)))
+    let mut ended = vec![game_match.id];
+    outbox::record(&MatchCompleted { game_match, result }).await?;
+    let row = GameServer::query().filter(GameServer::id.eq(server.id));
+    row.update_values(values! { matches: col("matches") - 1 })
+        .await?;
+    row.filter(GameServer::state.eq(ServerState::Allocated) & GameServer::matches.eq(0))
+        .update_values(values! { state: ServerState::Ready })
+        .await?;
+    // With `then_shutdown` the server ends now; a draining one ends with its last match.
+    let shut_down = if report.then_shutdown {
+        live()
+    } else {
+        GameServer::state.eq(ServerState::Draining) & GameServer::matches.eq(0)
+    };
+    if let Some(abandoned) = end(server.id, ServerState::Shutdown, shut_down, now).await? {
+        ended.extend(abandoned);
+    }
+    Ok(Some(ended))
 }
 
 /// Shut `server` down: `shutdown`, its matches abandoned with `MatchAbandoned`. What its
@@ -144,7 +147,7 @@ pub(crate) async fn deregister(server: &GameServer) -> laravel::Result<ServerSta
             .map_or(server.state, |server| server.state);
         return Err(Error::ServerGone { state }.into());
     };
-    dispatch(None, abandoned, AbandonReason::ServerShutdown).await?;
+    outbox::publish_now(&abandoned).await?;
     Ok(ServerStatus {
         state: ServerState::Shutdown.into(),
         matches: Vec::new(),
@@ -163,8 +166,7 @@ pub(crate) struct Swept {
 /// Take out the live servers whose heartbeats stopped, across organizations, up to
 /// [`SWEEP_AT_MOST`] a run: each `unhealthy` by one conditional `UPDATE` on the condition it was
 /// found by, so a heartbeat that committed first wins, and its matches abandoned with
-/// `MatchAbandoned` once it commits. A listener's failure doesn't stop the others' events: the
-/// first is returned once every event is out.
+/// `MatchAbandoned`, published once it commits.
 pub(crate) async fn sweep() -> laravel::Result<Swept> {
     let now = laravel::now().timestamp();
     let unhealthy = || live() & GameServer::healthy_until.lt(now);
@@ -177,7 +179,6 @@ pub(crate) async fn sweep() -> laravel::Result<Swept> {
     )
     .await?;
     let mut swept = Swept::default();
-    let mut failed = None;
     for id in ids {
         let ended = unscoped(db::transaction_with_attempts(ATTEMPTS, async |_| {
             Box::pin(end(id, ServerState::Unhealthy, unhealthy(), now)).await
@@ -187,12 +188,62 @@ pub(crate) async fn sweep() -> laravel::Result<Swept> {
         let Some(abandoned) = ended else { continue };
         swept.servers += 1;
         swept.matches += abandoned.len();
-        keep_first(
-            &mut failed,
-            dispatch(None, abandoned, AbandonReason::ServerUnhealthy).await,
-        );
+        outbox::publish_now(&abandoned).await?;
     }
-    failed.map_or(Ok(swept), Err)
+    Ok(swept)
+}
+
+/// Revoke the fleet key `key_id`, and drain its servers in the same transaction: one that's
+/// `ready` or `allocated` becomes `draining`, which takes no new match and shuts down when its
+/// last match ends, and one with no match shuts down now. `at_once` shuts every one down now,
+/// abandoning their matches.
+pub(crate) async fn revoke(key_id: Ulid, at_once: bool) -> laravel::Result<Revoked> {
+    let now = laravel::now().timestamp();
+    let (revoked, abandoned) = unscoped(db::transaction_with_attempts(ATTEMPTS, async |_| {
+        Box::pin(drain(key_id, at_once, now)).await
+    }))
+    .await?;
+    outbox::publish_now(&abandoned).await?;
+    Ok(revoked)
+}
+
+/// The transaction of [`revoke`]: what it did, and the matches it abandoned.
+async fn drain(
+    key_id: Ulid,
+    at_once: bool,
+    now: Timestamp,
+) -> laravel::Result<(Revoked, Vec<Ulid>)> {
+    db::table("game_fleet_keys")
+        .filter(col("id").eq(key_id) & col("revoked_at").is_null())
+        .update(values! { revoked_at: now, updated_at: now })
+        .await?;
+    let servers = GameServer::query().filter(GameServer::fleet_key_id.eq(key_id) & live());
+    // One statement locks them all, so an allocation skips them or finds them draining.
+    servers
+        .clone()
+        .filter(GameServer::state.is_in([ServerState::Ready, ServerState::Allocated]))
+        .update_values(values! { state: ServerState::Draining })
+        .await?;
+    let ids: Vec<Ulid> = servers.pluck(GameServer::id).await?;
+    let mut revoked = Revoked::default();
+    let mut abandoned = Vec::new();
+    for id in ids {
+        let idle = if at_once {
+            live()
+        } else {
+            GameServer::state.is_in([ServerState::Registering, ServerState::Draining])
+                & GameServer::matches.eq(0)
+        };
+        match end(id, ServerState::Shutdown, idle, now).await? {
+            Some(matches) => {
+                revoked.shut_down += 1;
+                abandoned.extend(matches);
+            }
+            None => revoked.draining += 1,
+        }
+    }
+    revoked.abandoned = abandoned.len();
+    Ok((revoked, abandoned))
 }
 
 /// A live server.
@@ -212,15 +263,15 @@ async fn lock(id: Ulid) -> laravel::Result<()> {
 }
 
 /// End the server `id` as `state`, with `ended_at` and no matches, if `condition` holds of it,
-/// and abandon its matches: the abandoned matches, oldest first, or `None` when the condition
-/// didn't hold, as for a server that ended already. The conditional `UPDATE` comes first, so it's
-/// the server's lock.
+/// and abandon its matches, each with its `MatchAbandoned` in the outbox: the abandoned matches'
+/// ids, oldest first, or `None` when the condition didn't hold, as for a server that ended
+/// already. The conditional `UPDATE` comes first, so it's the server's lock.
 async fn end(
     id: Ulid,
     state: ServerState,
     condition: Condition,
     now: Timestamp,
-) -> laravel::Result<Option<Vec<GameMatch>>> {
+) -> laravel::Result<Option<Vec<Ulid>>> {
     let ended = GameServer::query()
         .filter(GameServer::id.eq(id) & condition)
         .update_values(values! { state: state, matches: 0, ended_at: now })
@@ -247,61 +298,15 @@ async fn end(
         .order_by(GameMatch::id.asc())
         .get()
         .await?;
-    Ok(Some(abandoned))
-}
-
-/// Dispatch `completed`, then `MatchAbandoned` with `reason` for each of `abandoned`, each as its
-/// match's organization. Every event goes out even when a listener fails: the first failure is
-/// returned at the end, and any other is reported.
-async fn dispatch(
-    completed: Option<MatchCompleted>,
-    abandoned: Vec<GameMatch>,
-    reason: AbandonReason,
-) -> laravel::Result<()> {
-    let mut failed = None;
-    if let Some(completed) = completed {
-        let organization_id = completed.game_match.organization_id;
-        keep_first(&mut failed, dispatch_as(organization_id, completed).await);
-    }
+    let reason = if state == ServerState::Unhealthy {
+        AbandonReason::ServerUnhealthy
+    } else {
+        AbandonReason::ServerShutdown
+    };
+    let mut ids = Vec::with_capacity(abandoned.len());
     for game_match in abandoned {
-        let organization_id = game_match.organization_id;
-        let event = MatchAbandoned { game_match, reason };
-        keep_first(&mut failed, dispatch_as(organization_id, event).await);
+        ids.push(game_match.id);
+        outbox::record(&MatchAbandoned { game_match, reason }).await?;
     }
-    failed.map_or(Ok(()), Err)
-}
-
-/// Keep `result`'s error in `failed` if it's the first, and report it if it isn't.
-fn keep_first(failed: &mut Option<laravel::Error>, result: laravel::Result<()>) {
-    if let Err(error) = result {
-        match failed {
-            None => *failed = Some(error),
-            Some(_) => laravel::report(error),
-        }
-    }
-}
-
-/// Dispatch `event` as the organization `organization_id`, as its listeners expect: current,
-/// with the `organization` feature. Organization `0`, or one that's gone, has none current, so a
-/// listener's scoped query is refused rather than run in another's.
-#[cfg(feature = "organization")]
-async fn dispatch_as<E: Send + Sync + 'static>(
-    organization_id: i64,
-    event: E,
-) -> laravel::Result<()> {
-    if organization_id != 0
-        && let Some(organization) =
-            laravel_organization::Organization::find(organization_id).await?
-    {
-        return organization
-            .execute(|| laravel::event::dispatch(event))
-            .await;
-    }
-    laravel::event::dispatch(event).await
-}
-
-/// Dispatch `event`: without the `organization` feature every event is organization `0`'s.
-#[cfg(not(feature = "organization"))]
-async fn dispatch_as<E: Send + Sync + 'static>(_: i64, event: E) -> laravel::Result<()> {
-    laravel::event::dispatch(event).await
+    Ok(Some(ids))
 }

@@ -203,3 +203,59 @@ async fn a_server_whose_heartbeats_stop_is_swept_and_its_match_handed_back_once(
     let next = allocate(&cluster).await.unwrap();
     assert_eq!(next.server_id.to_string(), again.id());
 }
+
+#[tokio::test]
+async fn a_server_whose_key_is_revoked_finishes_its_match_then_is_shut_down() {
+    let cluster = cluster_of(1, fleets()).await;
+    let url = cluster.serve().await;
+    let mut key = cluster
+        .on(0, async || FleetKey::issue("eu-ranked").await.unwrap())
+        .await;
+    let server = MatchServer::register(
+        Registration::new(&url, &key.plain_text)
+            .address("203.0.113.7")
+            .port("game", 7777),
+    )
+    .await
+    .unwrap();
+    server.ready().await.unwrap();
+    let allocation = allocate(&cluster).await.unwrap();
+    let assignment = tokio::time::timeout(Duration::from_secs(5), server.next_assignment())
+        .await
+        .expect("a heartbeat a second")
+        .unwrap()
+        .unwrap();
+
+    let revoked = cluster
+        .on(0, async || key.key.revoke().await.unwrap())
+        .await;
+    assert_eq!((revoked.draining, revoked.shut_down), (1, 0));
+    // The next heartbeat says so; the match goes on, and its players still get in.
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while server.state() != Wire::Draining {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    })
+    .await
+    .expect("a heartbeat a second");
+    assert_eq!(server.assignments(), std::slice::from_ref(&assignment));
+    server
+        .verify_join(&allocation.join_tokens["7"])
+        .await
+        .unwrap();
+    assert!(
+        allocate(&cluster).await.unwrap_err().is_no_server_ready(),
+        "it takes no new match"
+    );
+
+    server
+        .report(&assignment)
+        .place_team("red", 1)
+        .place_team("blue", 2)
+        .await
+        .unwrap();
+    assert_eq!(server.state(), Wire::Shutdown);
+    assert_eq!(server.next_assignment().await.unwrap(), None);
+    let row = cluster.row(server.id()).await;
+    assert_eq!((row.state, row.matches), (ServerState::Shutdown, 0));
+}

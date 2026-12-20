@@ -26,44 +26,50 @@ Fleet .region(region) .label(key, value) .heartbeat_every(span) .unhealthy_after
 | --- | --- | --- |
 | `GAME_SERVER_PATH` | `/game` | Where the match servers' routes are |
 | `GAME_SERVER_JOIN_TOKEN_TTL_SECONDS` | `300` | How long a join token is good for: 30 to 86,400 |
-| `GAME_SERVER_REGISTRATIONS_PER_MINUTE` | `120` | Registrations each client IP may make a minute: 1 or more |
+| `GAME_SERVER_REGISTRATIONS_PER_MINUTE` | `120` | Registrations each fleet key may make a minute, counted once the key is checked: 1 or more |
 | `GAME_SERVER_REQUESTS_PER_MINUTE` | `600` | Requests each registered server may make a minute, on all its routes: 1 or more |
-| `GAME_SERVER_PRUNE_AFTER_DAYS` | `7` | How long `game-server:prune` keeps a server that ended: 1 to 3,650 |
+| `GAME_SERVER_PRUNE_AFTER_DAYS` | `7` | How long `game-server:prune` keeps a server that ended, and an event published: 1 to 3,650 |
 
 ## Types and calls
 
 | Item | What it is |
 | --- | --- |
-| `FleetKey::issue(fleet).await -> NewFleetKey { key, plain_text }` | A new key, in the current organization; `plain_text` is `{id}\|{secret}`, shown once |
-| `fleet_key.revoke().await` | It registers no more servers |
-| `GameServer` | Model of `game_servers`: `id`, `organization_id`, `fleet`, `region`, `address`, `ports`, `labels`, `capacity`, `matches`, `state`, `heartbeats`, `last_heartbeat_at`, `healthy_until`, `ready_at`, `ended_at`, timestamps; `Authenticatable` |
-| `ServerState` | `Registering`, `Ready`, `Allocated`, `Shutdown`, `Unhealthy`; `is_live()`, `LIVE` |
+| `FleetKey::issue(fleet).await -> NewFleetKey { key, plain_text }` | A new key, in the current organization (`Config` with the `organization` feature and none current); `plain_text` is `{id}\|{secret}`, shown once |
+| `fleet_key.revoke()` `.now()` `.await -> Revoked { shut_down, draining, abandoned }` | A `PendingRevoke`: the key registers no more servers, its servers with a match drain and the others shut down; `.now()` shuts them all down and abandons their matches |
+| `GameServer` | Model of `game_servers`: `id`, `organization_id`, `fleet`, `fleet_key_id`, `region`, `address`, `ports`, `labels`, `capacity`, `matches`, `state`, `heartbeats`, `last_heartbeat_at`, `healthy_until`, `ready_at`, `ended_at`, timestamps; `Authenticatable` |
+| `ServerState` | `Registering`, `Ready`, `Allocated`, `Draining` (its key revoked: no new match, shut down when its last ends), `Shutdown`, `Unhealthy`; `is_live()`, `LIVE` |
 | `ServerTokens` | `RequestGuard<User = GameServer>`: `Authenticate::via::<ServerTokens>()` |
 | `GameMatch`, `MatchState` | Model of `game_matches`; `Allocated`, `Completed`, `Abandoned` |
 | `MatchResult` | Model of `match_results`: `placements`, `scores`, `stats` |
 | `Team`, `Placement` | The client crate's, re-exported |
-| `GameServers::allocate(AllocationRequest).await -> Allocation` | A match on a live, healthy server of the request with a free slot, fullest first, then oldest; `NoServerReady` when there's none, with nothing written |
-| `AllocationRequest::new(region)` `.fleet` `.label` `.allocation_key` `.players` `.team` `.session` | What the match needs; a retry with the allocation key gets the same match while it lasts |
+| `GameServers::allocate(AllocationRequest).await -> Allocation` | A match in the current organization (`Config` with the `organization` feature and none current) on a ready or allocated, healthy server of the request with a free slot, fullest first, then oldest; `NoServerReady` when there's none, with nothing written |
+| `AllocationRequest::new(region)` `.fleet` `.label` `.allocation_key` `.players` `.team` `.session` | What the match needs; a retry with the allocation key and the same players gets the same match while it's allocated, and anything else `AllocationKeyUsed` |
 | `Allocation { match_id, server_id, fleet, region, address, ports, join_tokens, join_tokens_expire_at }` | Where the match got, and each player's join token; `Serialize`, and `Debug` hides the tokens |
 | `testing::ready_server(fleet).await -> TestServer { id, token, signing_secret }` | A registered, ready server at `127.0.0.1:7777`, capacity 1, in the current organization; `Debug` hides the token and the secret |
 | `testing::sweep().await` | The sweeper, now; it panics with what failed |
-| `MatchCompleted { game_match, result }` | Fired once a match's result is in, after the commit, as the match's organization |
-| `MatchAbandoned { game_match, reason }`, `AbandonReason` | Fired once for each match whose server ended before its result: `ServerUnhealthy` (swept) or `ServerShutdown` (`DELETE`, or another match's `then_shutdown`) |
+| `MatchCompleted { game_match, result }` | Published at least once when a match's result is in, as the match's organization |
+| `MatchAbandoned { game_match, reason }`, `AbandonReason` | Published at least once for each match whose server ended before its result: `ServerUnhealthy` (swept) or `ServerShutdown` (`DELETE`, another match's `then_shutdown`, or its key revoked `now`) |
+
+The events go through the `game_server_outbox` table: written in the transaction that ended the
+match, published after the commit, and again by the `game-server:outbox` tick (every second in
+each long-lived process) when a publisher died or a listener failed, a minute after it was taken.
+`game_match.id` is the same on each delivery, so a listener can drop a repeat.
 
 An allocation's region and fleet are names, as a fleet's; its labels as a fleet's; 1 to 1,000
 players once deduplicated (in the order first given, by `players` or `team`), each 1 to 64
-characters with no control character; an allocation key of 1 to 128 such characters; teams named
-1 to 64 such characters, each name once, a player on one team at most; a session of up to 16,384
-bytes of JSON; a fleet of the request's region. Anything else is `Invalid`, before anything is
-read or written.
+characters with no control character and no space at either end (laravel's input middleware trims
+a result's); an allocation key of 1 to 128 characters with no control character; teams named 1 to
+64 such characters, each name once, a player on one team at most; a session of up to 16,384 bytes
+of JSON; a fleet of the request's region. Anything else is `Invalid`, before anything is read or
+written.
 
 ## Commands
 
 | Command | Schedule | What it does |
 | --- | --- | --- |
-| `game-server:fleet-key <fleet> [--revoke <id>] [--organization <id>]` | | Issues a key and prints it once, or revokes one |
+| `game-server:fleet-key <fleet> [--revoke <id> [--now]] [--organization <id>]` | | Issues a key and prints it once, or revokes one of the organization's: its servers drain, or shut down with `--now`, and it prints how many. `--organization` is required with the `organization` feature |
 | `game-server:sweep` | every five seconds, on one runner | Takes out up to 500 live servers past their threshold (`unhealthy`) and abandons their matches; prints `N servers missed their heartbeats and are unhealthy; M of their matches were abandoned.` |
-| `game-server:prune` | daily, on one runner | Deletes, 1,000 at a time, the servers that ended more than `GAME_SERVER_PRUNE_AFTER_DAYS` ago and their labels; matches and results stay. Prints `Pruned N servers that ended more than D days ago.` |
+| `game-server:prune` | daily, on one runner | Deletes, 1,000 at a time, the servers that ended more than `GAME_SERVER_PRUNE_AFTER_DAYS` ago and their labels, and the events published before then; matches and results stay. Prints `Pruned N servers that ended and E events published more than D days ago.` |
 
 The schedule needs `schedule:run` in cron every minute; it repeats the sweep every five seconds
 for the rest of the minute.
@@ -82,7 +88,7 @@ Under `GAME_SERVER_PATH`, outside the `web` group, JSON in and out, every answer
 
 A registration's `address` is 1 to 253 characters with no space; `ports` 1 to 16, each name 1 to
 32 of `a-z`, `0-9`, `-`, each port 1 to 65535; `capacity` 1 to 100 (1 without it); `labels` as a
-fleet's, up to 32 with the fleet's, none of the fleet's keys.
+fleet's, up to 32 with the fleet's, none of the keys any fleet sets.
 
 A result places every player of the match exactly once, at places from 1 (players who tie share
 one); `scores` are whole numbers of the match's players; `stats` any JSON up to 16,384 bytes. With
@@ -118,10 +124,11 @@ shape) and `429` (a rate limit) are JSON on the match servers' routes too.
 | Table | Columns | Indexes |
 | --- | --- | --- |
 | `game_fleet_keys` | `id` ULID, `organization_id`, `fleet`, `key_hash`, `last_used_at`, `revoked_at`, timestamps | `(organization_id, fleet)` |
-| `game_servers` | `id` ULID, `organization_id`, `fleet`, `region`, `address`, `ports` JSON, `labels` JSON, `capacity`, `matches`, `state`, `token_hash`, `signing_secret` (encrypted), `heartbeats`, `last_heartbeat_at`, `healthy_until`, `ready_at`, `ended_at`, timestamps | `(organization_id, region, state, healthy_until)`, `(state, healthy_until)`, `(ended_at)` |
+| `game_servers` | `id` ULID, `organization_id`, `fleet`, `fleet_key_id` ULID, `region`, `address`, `ports` JSON, `labels` JSON, `capacity`, `matches`, `state`, `token_hash`, `signing_secret` (encrypted), `heartbeats`, `last_heartbeat_at`, `healthy_until`, `ready_at`, `ended_at`, timestamps | `(organization_id, region, state, healthy_until)`, `(state, healthy_until)`, `(ended_at)`, `(fleet_key_id, state)` |
 | `game_server_labels` | `id`, `server_id`, `key`, `value` | unique `(server_id, key)`, `(key, value, server_id)` |
 | `game_matches` | `id` ULID, `organization_id`, `allocation_key`, `server_id`, `fleet`, `region`, `players` JSON, `teams` JSON, `session` JSON, `state`, `allocated_at`, `ended_at`, timestamps | unique `(organization_id, allocation_key)`, `(server_id, state)` |
 | `match_results` | `id`, `organization_id`, `match_id` ULID, `server_id`, `placements` JSON, `scores` JSON, `stats` JSON, timestamps | unique `(match_id)` |
+| `game_server_outbox` | `id`, `match_id` ULID, `name`, `payload` JSON text, `attempts`, `locked_until`, `published_at`, `last_error`, `created_at` | unique `(match_id)`, `(published_at, id)` |
 
 ## The match server's crate
 

@@ -210,6 +210,9 @@ pub enum ServerState {
     Ready,
     /// It has one match or more.
     Allocated,
+    /// Its fleet key was revoked: it gets no new match, and the app shuts it down when its last
+    /// match ends.
+    Draining,
     /// It left. Final.
     Shutdown,
     /// It missed its heartbeats. Final: a live server registers again.
@@ -217,10 +220,13 @@ pub enum ServerState {
 }
 
 impl ServerState {
-    /// Whether the app still counts it: registering, ready or allocated.
+    /// Whether the app still counts it: registering, ready, allocated or draining.
     #[must_use]
     pub const fn is_live(self) -> bool {
-        matches!(self, Self::Registering | Self::Ready | Self::Allocated)
+        matches!(
+            self,
+            Self::Registering | Self::Ready | Self::Allocated | Self::Draining
+        )
     }
 }
 

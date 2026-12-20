@@ -30,8 +30,8 @@ pub(crate) struct Registration {
 
 impl Registration {
     /// The server's labels with its fleet's, or the error that says what to fix in the
-    /// registration.
-    fn check(&self, fleet: &Fleet) -> Result<BTreeMap<String, String>, Error> {
+    /// registration. A key any fleet sets is a fleet's word, so a server can't set it.
+    fn check(&self, fleets: &Fleets, fleet: &Fleet) -> Result<BTreeMap<String, String>, Error> {
         let invalid = |message: String| {
             Error::invalid(
                 "That registration isn't one the app can take.",
@@ -71,14 +71,14 @@ impl Registration {
                 self.capacity
             )));
         }
-        if let Some(key) = self
+        if let Some((key, setter)) = self
             .labels
             .keys()
-            .find(|key| fleet.labels.contains_key(*key))
+            .find_map(|key| fleets.setting(key).map(|setter| (key, setter)))
         {
             return Err(invalid(format!(
-                "sets the label {key:?}, which its fleet {:?} sets: leave it out, or give it another key",
-                fleet.name
+                "sets the label {key:?}, which the fleet {:?} sets: leave it out, or give it another key",
+                setter.name
             )));
         }
         let mut labels = fleet.labels.clone();
@@ -96,8 +96,9 @@ pub(crate) async fn register(
     key: &FleetKey,
     registration: Registration,
 ) -> laravel::Result<Registered> {
-    let fleet = Fleets::current().await?.get(&key.fleet)?;
-    let labels = registration.check(&fleet)?;
+    let fleets = Fleets::current().await?;
+    let fleet = fleets.get(&key.fleet)?;
+    let labels = registration.check(&fleets, &fleet)?;
     let (token, signing_secret) = (credentials::secret(), credentials::secret());
     let now = laravel::now().timestamp();
     let healthy_until = healthy_until(&fleet, now)?;
@@ -105,6 +106,7 @@ pub(crate) async fn register(
         let server = create!(GameServer {
             organization_id: key.organization_id,
             fleet: fleet.name.as_str(),
+            fleet_key_id: key.id,
             region: fleet.region_name(),
             address: registration.address.as_str(),
             ports: Json(registration.ports.clone()),

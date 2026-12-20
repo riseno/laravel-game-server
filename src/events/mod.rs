@@ -1,5 +1,8 @@
-//! What the crate dispatches. Both events fire after the commit that ended the match, once per
-//! match, as the match's organization; neither carries a token or a secret.
+//! What the crate dispatches. Each event is written to the outbox in the transaction that ended its
+//! match and dispatched after the commit, as the match's organization, at least once; neither
+//! carries a token or a secret.
+
+pub(crate) mod outbox;
 
 use laravel::event::Event;
 use serde::{Deserialize, Serialize};
@@ -7,8 +10,9 @@ use serde::{Deserialize, Serialize};
 use crate::{GameMatch, MatchResult};
 
 /// A match's server reported its result: where each player finished, their scores and stats.
-/// It fires once per match, after the result's commit; a second report of the match changes
-/// nothing and fires nothing. Key what a listener does by `game_match.id`.
+/// It fires after the result's commit; a second report of the match changes nothing and fires
+/// nothing. It comes at least once: a crash, or a listener's error, sends it again a minute later.
+/// A match ends once, so `game_match.id` is the event's id: key what a listener does by it.
 ///
 /// ```no_run
 /// use laravel::event::{Event, listener};
@@ -36,8 +40,8 @@ pub struct MatchCompleted {
 }
 
 /// A match ended without a result: its server stopped beating, or left. Its players are the app's
-/// to hand back, such as to the matchmaking queue. It fires once per match, after the commit that
-/// ended it.
+/// to hand back, such as to the matchmaking queue. It fires after the commit that ended it, at
+/// least once, as [`MatchCompleted`] does: key what a listener does by `game_match.id`.
 ///
 /// ```no_run
 /// use laravel::event::{Event, listener};

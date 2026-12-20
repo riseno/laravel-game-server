@@ -15,7 +15,8 @@ use serde::{Deserialize, Serialize};
 ///
 /// ```text
 /// registering ──ready──▶ ready ──allocate──▶ allocated ──last match ends──▶ ready
-///      └──────────────────┴─────────────────────┴──▶ shutdown, or unhealthy (both final)
+/// ready, allocated ──its fleet key is revoked──▶ draining ──last match ends──▶ shutdown
+/// any of them ──▶ shutdown, or unhealthy (both final)
 /// ```
 ///
 /// A server that isn't [live](Self::is_live) answers `410 server_gone` and registers again, as a
@@ -38,6 +39,8 @@ pub enum ServerState {
     Ready,
     /// It has one match or more; with a capacity over 1 it can take more until it's full.
     Allocated,
+    /// Its fleet key was revoked: it takes no new match, and shuts down when its last one ends.
+    Draining,
     /// It deregistered, or its last report shut it down. Final.
     Shutdown,
     /// The sweeper saw its heartbeats stop. Final.
@@ -46,12 +49,20 @@ pub enum ServerState {
 
 impl ServerState {
     /// The states the app still counts a server in.
-    pub const LIVE: [Self; 3] = [Self::Registering, Self::Ready, Self::Allocated];
+    pub const LIVE: [Self; 4] = [
+        Self::Registering,
+        Self::Ready,
+        Self::Allocated,
+        Self::Draining,
+    ];
 
-    /// Whether the app still counts the server: registering, ready or allocated.
+    /// Whether the app still counts the server: registering, ready, allocated or draining.
     #[must_use]
     pub const fn is_live(self) -> bool {
-        matches!(self, Self::Registering | Self::Ready | Self::Allocated)
+        matches!(
+            self,
+            Self::Registering | Self::Ready | Self::Allocated | Self::Draining
+        )
     }
 }
 
@@ -61,6 +72,7 @@ impl fmt::Display for ServerState {
             Self::Registering => "registering",
             Self::Ready => "ready",
             Self::Allocated => "allocated",
+            Self::Draining => "draining",
             Self::Shutdown => "shutdown",
             Self::Unhealthy => "unhealthy",
         })
@@ -73,6 +85,7 @@ impl From<ServerState> for protocol::ServerState {
             ServerState::Registering => Self::Registering,
             ServerState::Ready => Self::Ready,
             ServerState::Allocated => Self::Allocated,
+            ServerState::Draining => Self::Draining,
             ServerState::Shutdown => Self::Shutdown,
             ServerState::Unhealthy => Self::Unhealthy,
         }
@@ -110,6 +123,8 @@ pub struct GameServer {
     #[default]
     pub organization_id: i64,
     pub fleet: String,
+    /// The [`FleetKey`](crate::FleetKey) it registered with: revoking the key drains it.
+    pub fleet_key_id: Ulid,
     /// Its fleet's region.
     pub region: String,
     /// Where players connect: a host name or an IP address.

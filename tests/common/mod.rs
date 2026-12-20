@@ -67,9 +67,12 @@ impl Cluster {
         &self.apps[0]
     }
 
-    /// Run `work` on instance `i`, as a request to that server would.
+    /// Run `work` on instance `i`, as a request to that server would: with the `organization`
+    /// feature, in [`ORGANIZATION`].
     pub async fn on<T>(&self, i: usize, work: impl AsyncFnOnce() -> T) -> T {
-        self.apps[i % self.apps.len()].scope(work).await
+        self.apps[i % self.apps.len()]
+            .scope(async || in_organization(work).await)
+            .await
     }
 
     /// Move every instance's clock to `time`, where it stands still.
@@ -93,7 +96,10 @@ impl Cluster {
             .map(|i| {
                 let app = self.apps[i % self.apps.len()].clone();
                 let job = work(i);
-                tokio::spawn(async move { app.scope(async || job.await).await })
+                tokio::spawn(async move {
+                    app.scope(async || in_organization(async || job.await).await)
+                        .await
+                })
             })
             .collect();
         let mut results = Vec::with_capacity(n);
@@ -248,6 +254,40 @@ impl Cluster {
     }
 }
 
+/// The organization a cluster's work runs in, as an app's requests do with the `organization`
+/// feature, which refuses a key or a match with none current: one no test makes, or `0` without
+/// the feature.
+pub const ORGANIZATION: i64 = if cfg!(feature = "organization") {
+    99
+} else {
+    0
+};
+
+/// `game-server:fleet-key`'s flag for [`ORGANIZATION`], which the command needs with the
+/// `organization` feature.
+pub fn organization_flag() -> String {
+    if cfg!(feature = "organization") {
+        format!(" --organization {ORGANIZATION}")
+    } else {
+        String::new()
+    }
+}
+
+/// Runs `work` in [`ORGANIZATION`], past the guard, as the tests read across organizations.
+#[cfg(feature = "organization")]
+pub async fn in_organization<T>(work: impl AsyncFnOnce() -> T) -> T {
+    let organization = organization(ORGANIZATION, "Tests");
+    unscoped(organization.execute(|| async move { Ok(work().await) }))
+        .await
+        .expect("work in the tests' organization")
+}
+
+/// Runs `work`: without the `organization` feature there's no organization.
+#[cfg(not(feature = "organization"))]
+pub async fn in_organization<T>(work: impl AsyncFnOnce() -> T) -> T {
+    work().await
+}
+
 /// Runs `work` past laravel-organization's guard, when an app has it on: the tests read and write
 /// across organizations, as the crate's routes and the sweeper do.
 pub async fn unscoped<F: IntoFuture>(work: F) -> F::Output {
@@ -355,9 +395,10 @@ fn new_database() -> (String, Database) {
 const APP_KEY: &str = "base64:AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8=";
 
 /// An instance's settings and the tests' own migrations (the cache store's tables, so the rate
-/// limits are shared as production's are), without the crate's provider.
+/// limits are shared as production's are), without the crate's provider. With the `organization`
+/// feature, laravel-organization's provider, as an app with the feature has it.
 pub fn application(url: &str) -> ApplicationBuilder {
-    Application::configure()
+    let application = Application::configure()
         .for_testing(env!("CARGO_MANIFEST_DIR"))
         .with_envs([
             ("APP_KEY", APP_KEY),
@@ -365,8 +406,34 @@ pub fn application(url: &str) -> ApplicationBuilder {
             ("DB_MAX_CONNECTIONS", "4"),
             ("CACHE_STORE", "database"),
         ])
-        .with_migrations(migrations())
+        .with_migrations(migrations());
+    #[cfg(feature = "organization")]
+    let application = application
+        .with_env("ORGANIZATION_PROJECTS", "false")
+        .with_providers(|providers| {
+            providers.add(laravel_organization::OrganizationServiceProvider::<User>::new());
+        });
+    application
 }
+
+/// The users that laravel-organization's organizations belong to.
+#[cfg(feature = "organization")]
+#[laravel::model::model]
+#[derive(laravel::auth::Authenticatable)]
+pub struct User {
+    pub id: u64,
+    pub name: String,
+    pub email: String,
+    #[serde(skip)]
+    pub password: laravel::hash::PasswordHash,
+    #[serde(skip)]
+    pub remember_token: Option<laravel::auth::RememberToken>,
+    pub created_at: Timestamp,
+    pub updated_at: Timestamp,
+}
+
+#[cfg(feature = "organization")]
+impl laravel_organization::prelude::HasOrganizations for User {}
 
 /// `n` instances on a new, migrated database, with [`fleets`].
 pub async fn cluster(n: usize) -> Cluster {
@@ -393,6 +460,19 @@ pub async fn cluster_with(n: usize, make: impl Fn(&str, usize) -> ApplicationBui
         .command("migrate:fresh --force")
         .await
         .assert_successful();
+    #[cfg(feature = "organization")]
+    apps[0]
+        .scope(async || {
+            let now = laravel::now().timestamp();
+            db::table("organizations")
+                .insert(values! {
+                    id: ORGANIZATION, owner_id: 1, name: "Tests", slug: "tests",
+                    created_at: now, updated_at: now,
+                })
+                .await
+                .unwrap();
+        })
+        .await;
     Cluster {
         apps,
         url,

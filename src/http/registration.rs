@@ -34,11 +34,12 @@ struct Registering {
 
 /// `POST {path}/servers` `{address, ports, capacity?, labels?}` with a fleet key as the bearer
 /// token: a new server of the key's fleet, in the key's organization, `registering`. Limited to
-/// `GAME_SERVER_REGISTRATIONS_PER_MINUTE` per client IP, counted before the key is checked.
+/// `GAME_SERVER_REGISTRATIONS_PER_MINUTE` per fleet key, counted once the key is checked, so a
+/// request without the key can't spend the servers' minute.
 async fn register(request: Request) -> laravel::Result<Created<Data<Registered>>> {
-    let limit = Limit::per_minute(GameServerConfig::current().registrations_per_minute);
-    rate_limit::attempt(&format!("game-server:register:{}", request.ip()), limit).await??;
     let key = FleetKey::authenticate(request.bearer_token()).await?;
+    let limit = Limit::per_minute(GameServerConfig::current().registrations_per_minute);
+    rate_limit::attempt(&format!("game-server:register:{}", key.id), limit).await??;
     let Registering {
         address,
         ports,

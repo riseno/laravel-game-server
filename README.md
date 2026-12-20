@@ -4,7 +4,7 @@ Dedicated match servers for [Laravel Rust](https://github.com/laravel/rust-frame
 defined in code, match servers that register with a fleet key and send heartbeats, allocation
 that never gives one slot to two matches on any number of app servers, signed join tokens the
 match server checks without calling the app, a sweeper for servers that stop beating, and match
-results with a `MatchCompleted` event. Its match-server side is
+results with a `MatchCompleted` event that comes at least once. Its match-server side is
 [laravel-game-server-client](client/README.md).
 
 ## At a glance
@@ -91,19 +91,26 @@ takes them out. Boot refuses a fleet that can't work, with an error that names w
 ## Give the fleet a key
 
 ```text
-laravel game-server:fleet-key eu-ranked                    # prints the key once, and its id
-laravel game-server:fleet-key eu-ranked --revoke 01K7X..   # a revoked key registers no more servers
+laravel game-server:fleet-key eu-ranked                          # prints the key once, and its id
+laravel game-server:fleet-key eu-ranked --revoke 01K7X..         # no more servers; its own drain
+laravel game-server:fleet-key eu-ranked --revoke 01K7X.. --now   # and its servers shut down now
 ```
 
 ```rust,no_run
 # use laravel_game_server::FleetKey;
 # async fn example() -> laravel::Result<()> {
-let issued = FleetKey::issue("eu-ranked").await?;   // issued.plain_text is the key, shown once
+let mut issued = FleetKey::issue("eu-ranked").await?;   // issued.plain_text is the key, shown once
+let revoked = issued.key.revoke().await?;                // or .revoke().now() for a key that leaked
 # Ok(()) }
 ```
 
 A key is `{id}|{secret}`, kept only as its SHA-256 and compared in constant time. A fleet can
 have several keys at once: issue the new one, move the servers to it, revoke the old one.
+
+A revoked key registers no more servers, and the servers it registered drain: one with a match is
+`draining`, which takes no new match, still reports the matches it has, and shuts down when the
+last one ends; one with no match shuts down now. `--now` (`.revoke().now()`) shuts them all down
+at once and abandons their matches. The command prints how many servers it drained or stopped.
 
 ## Register a match server
 
@@ -122,11 +129,17 @@ POST /game/servers/{id}/ready          Authorization: Bearer <server token>
 - The answer is the only place the server token and the signing secret appear: the server keeps
   them in memory. The fleet, its region and the organization come from the key, never the body.
 - A server is `registering` until `ready`; then `ready`, `allocated` while it has matches, and
-  ready again when its last match ends. `shutdown` and `unhealthy` are final: a live server
-  registers again, as a new server, when it's told `410 server_gone`.
+  ready again when its last match ends, or `draining` once its key is revoked. `shutdown` and
+  `unhealthy` are final: a live server registers again, as a new server, when it's told
+  `410 server_gone`.
 - The routes are outside the `web` group (no session, no CSRF token) and always answer JSON.
-  Registrations are limited per client IP, and a server's requests per server; on several app
-  servers the limits need a shared cache store (`CACHE_STORE=database` or `redis`).
+  Registrations are limited per fleet key, counted once the key is checked, and a server's
+  requests per server; on several app servers the limits need a shared cache store
+  (`CACHE_STORE=database` or `redis`).
+- A server may add labels of its own, but not a label key any fleet sets, so a server of one fleet
+  can't pass for another's.
+- Serve the app over `https://`: the fleet key, the server token and the signing secret go over
+  the API's URL.
 - An app's own routes for match servers can sign them in with the crate's guard:
   `route.middleware(Authenticate::via::<ServerTokens>())`, then `Authenticated<GameServer>`.
 
@@ -155,15 +168,18 @@ for (player, token) in &allocation.join_tokens {
   one match on any number of app servers. The server gets the match on its next heartbeat.
 - **`NoServerReady`** (`503`) when no server can take it, and nothing is written: try again in a
   moment.
-- **The allocation key** is unique in the organization. A retry while its match is allocated
-  gets that match, with fresh join tokens, whatever the retry's players; once the match ended,
-  it's `AllocationKeyUsed` (`409`). Two allocations at once with one key make one match.
-- **Players** are the app's ids, as strings of 1 to 64 characters, 1 to 1,000 a match. A player
+- **The allocation key** is unique in the organization. A retry with the same players, in any
+  order, while its match is allocated gets that match, with fresh join tokens; other players, or a
+  match that ended, get `AllocationKeyUsed` (`409`). Two allocations at once with one key make one
+  match.
+- **Players** are the app's ids, as strings of 1 to 64 characters with no control character and
+  no space at either end (Laravel trims a result's strings), 1 to 1,000 a match. A player
   given twice plays once, in the order first given. A player on two teams, two teams of one name,
   or a session over 16 KB of JSON is `Invalid` (`422`), and so is a fleet of another region.
 - **Join tokens** are signed with the server's own secret and good for
-  `GAME_SERVER_JOIN_TOKEN_TTL_SECONDS` (`allocation.join_tokens_expire_at`). They're each
-  player's bearer credential: `Allocation`'s `Debug` hides them.
+  `GAME_SERVER_JOIN_TOKEN_TTL_SECONDS` (`allocation.join_tokens_expire_at`), by the app server's
+  clock against the match server's: keep both on NTP. They're each player's bearer credential:
+  `Allocation`'s `Debug` hides them.
 
 ## Heartbeats, results and the sweeper
 
@@ -200,8 +216,8 @@ pub async fn requeue(event: Event<MatchAbandoned>) -> laravel::Result<()> {
   answers every match it has now, not only the new ones, so a lost answer loses nothing.
 - A result places every player of the match once: players who tie share a place, so place
   no-shows last together. Scores name any of them; stats are any JSON up to 16 KB. Sent again, it
-  answers `recorded: false` and changes nothing, and `MatchCompleted` fires once. Another server's
-  match is `404 unknown_match`; an abandoned one is `409 match_ended`.
+  answers `recorded: false` and changes nothing. Another server's match is `404 unknown_match`;
+  an abandoned one is `409 match_ended`.
 - `"then_shutdown": true` takes the server out in the same transaction, so no match lands after
   it; any other match it had is abandoned. With `capacity` over 1, report the others first. A
   retry of that report, after a lost answer, is still `200 recorded: false`.
@@ -209,11 +225,15 @@ pub async fn requeue(event: Event<MatchAbandoned>) -> laravel::Result<()> {
 - `game-server:sweep` runs every five seconds on one server (keep `schedule:run` in cron every
   minute): a server past its threshold is `unhealthy`, and its matches are abandoned with
   `MatchAbandoned { reason: ServerUnhealthy }`. `game-server:prune` deletes, daily, the servers
-  that ended more than `GAME_SERVER_PRUNE_AFTER_DAYS` ago; matches and results stay.
-- The events fire after the commit, as the match's organization. If a listener fails, the others
-  still fire and the first error is returned (the route answers `500` with the result kept, so
-  the retry gets `recorded: false`); queue a listener whose work must not be lost
-  (`#[listener(queued)]`).
+  that ended more than `GAME_SERVER_PRUNE_AFTER_DAYS` ago, and the events published before then;
+  matches and results stay.
+- The events come at least once, as the match's organization. Each is written to
+  `game_server_outbox` in the transaction that ended its match, and published after the commit.
+  The `game-server:outbox` tick, every second in each of the app's long-lived processes,
+  publishes what's left: at once if the app server died before publishing, a minute later if it
+  died while publishing or a listener failed (its error is reported and kept on the row), to
+  every listener again. `event.game_match.id` is the same on each delivery: a listener that
+  mustn't count a match twice drops one it has seen.
 - Laravel's input middleware trims every string of a body and turns an empty one into `null`,
   inside `stats` too.
 
@@ -259,8 +279,9 @@ server's own tests use the client crate's fake.
 
 With the `organization` feature, a fleet key belongs to the laravel-organization organization
 current when it's issued (`--organization <id>` from the console), and a server registered with it
-belongs to that organization and acts only in it, whatever it sends. A key issued outside an
-organization is organization `0`'s, as everything is without the feature.
+belongs to that organization and acts only in it, whatever it sends. Issuing a key or allocating
+a match with no organization current is `Config` (`500`), rather than act in none; without the
+feature everything is organization `0`'s.
 
 ## Many app servers at once
 

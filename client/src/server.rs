@@ -339,8 +339,9 @@ impl GameServer {
     }
 
     /// Send the report's body, then take the match off the server, as the app has: the server is
-    /// `ready` again at its last match, and `shutdown` with `then_shutdown`. It waits its turn
-    /// with the heartbeats, so an answer from before the report can't bring the match back.
+    /// `ready` again at its last match (`shutdown` if it was draining), and `shutdown` with
+    /// `then_shutdown`. It waits its turn with the heartbeats, so an answer from before the report
+    /// can't bring the match back.
     pub(crate) async fn send_report(
         &self,
         match_id: &str,
@@ -361,6 +362,7 @@ impl GameServer {
         let state = match state {
             _ if report.then_shutdown => ServerState::Shutdown,
             ServerState::Allocated if matches.is_empty() => ServerState::Ready,
+            ServerState::Draining if matches.is_empty() => ServerState::Shutdown,
             state => state,
         };
         self.apply(ServerStatus { state, matches });

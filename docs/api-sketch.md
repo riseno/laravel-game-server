@@ -55,7 +55,7 @@ server.shutdown().await?;
 | `Fleet` | app | A kind of match server, defined in code: its region, labels, and heartbeat period and threshold |
 | `FleetKey` | app | A model: a long secret a fleet's servers register with, stored as its SHA-256, one fleet's |
 | `GameServer` | app | A model: one registered match server process, its address, ports, labels, capacity and state |
-| `ServerState` | both | `registering`, `ready`, `allocated`, `shutdown`, `unhealthy` |
+| `ServerState` | both | `registering`, `ready`, `allocated`, `draining`, `shutdown`, `unhealthy` |
 | `GameServers` | app | The facade: `allocate` |
 | `AllocationRequest` / `Allocation` | app | What a match needs (region, labels, players, teams, session) and where it got (server, address, ports, join tokens) |
 | `GameMatch` | app | A model: one allocated match on one server, with its players, teams and session |
@@ -129,13 +129,14 @@ A server is **unhealthy** once `heartbeat_every × unhealthy_after` (15 s by def
 ```rust,ignore
 FleetKey::issue(fleet: &str) -> NewFleetKey                                    // ✓ async; UnknownFleet for an undefined fleet
 NewFleetKey { key: FleetKey, plain_text: String }                              // ✓ Debug hides plain_text
-fleet_key.revoke() -> ()                                                       // ✓ async; registrations with it are refused
+fleet_key.revoke() -> PendingRevoke   .now()   .await -> Revoked             // ✓ security review: its servers drain, or stop with now()
 FleetKey fields: id: Ulid, organization_id, fleet, last_used_at, revoked_at, created_at, updated_at   // ✓
 ```
 
 ```text
 laravel game-server:fleet-key eu-ranked                    # prints the new key once, and its id
-laravel game-server:fleet-key eu-ranked --revoke 01K7X..   # revokes one
+laravel game-server:fleet-key eu-ranked --revoke 01K7X..   # revokes one; its servers drain
+laravel game-server:fleet-key eu-ranked --revoke 01K7X.. --now   # and shut down at once
 laravel game-server:fleet-key eu-ranked --organization 3   # with the organization feature
 ```
 
@@ -143,10 +144,12 @@ laravel game-server:fleet-key eu-ranked --organization 3   # with the organizati
   is compared with the stored one in constant time (`subtle`). The secret is 48 random
   characters. The plain key exists only in the command's output and `NewFleetKey`.
 - A fleet can have several keys at once, so one can be rotated: issue the new one, move the
-  servers to it, revoke the old one. Revoking stops new registrations with it; servers already
-  registered keep their own server tokens.
+  servers to it, revoke the old one. Revoking stops new registrations with it, and drains the
+  servers it registered (owner's decision, security review): one with a match is `draining`,
+  takes no new match, reports its matches and shuts down with the last; one without shuts down
+  now. `--now` shuts them all down and abandons their matches.
 - With the `organization` feature, a key belongs to the organization current when it was issued
-  (the command's `--organization`); issued outside one, it belongs to organization `0`. A
+  (the command's `--organization`); with none current it's refused (security review). A
   server registered with it belongs to that organization and acts only in it: **the organization
   comes from the key, never from anything the server sends** (owner's decision 1).
 
@@ -158,6 +161,7 @@ bodies. The server's states:
 ```text
 registering ──ready──▶ ready ──allocate──▶ allocated ──last match ends──▶ ready
      │                   │                     │
+     │                   └──── key revoked ────┴──▶ draining ──last match ends──▶ shutdown
      └───────────────────┴─────────────────────┴──▶ shutdown   (it deregisters, or then_shutdown)
                                                └──▶ unhealthy  (it missed its heartbeats: final)
 ```
@@ -166,12 +170,15 @@ registering ──ready──▶ ready ──allocate──▶ allocated ──l
 - **ready**: `POST .../ready` (the client's `server.ready()`). It can take a match.
 - **allocated**: it has one match or more; with `capacity` over 1 it can take more until it has
   `capacity`. When its last match ends, it's **ready again by itself** (owner's decision 2).
-- **shutdown**: it deregistered, or its last report said `then_shutdown`. Final.
+- **draining**: its fleet key was revoked while it had a match (security review). It takes no new
+  match and reports the ones it has; with the last, it's shutdown.
+- **shutdown**: it deregistered, its last report said `then_shutdown`, or its key was revoked.
+  Final.
 - **unhealthy**: the sweeper saw its heartbeats stop. Final: **a live server re-registers** and
   gets a new id, as Agones never reuses an unhealthy GameServer. Its unfinished matches are handed
   back with `MatchAbandoned`.
 
-`ServerState::is_live()` is `registering | ready | allocated`. A request from a server that isn't
+`ServerState::is_live()` is `registering | ready | allocated | draining`. A request from a server that isn't
 live answers `410 server_gone`, which tells it to register again. A server's `capacity` is 1
 unless it registers with more (1 to 100).
 
@@ -223,8 +230,9 @@ Team { name: String, players: Vec<String> }                                     
 - **`NoServerReady`** (`503 no_server_ready`) when no server qualifies; nothing is written. The
   caller retries in a moment (laravel-matchmaking keeps the ticket matched meanwhile).
 - **The allocation key**: unique per organization. A retry with a key whose match is still
-  allocated returns that allocation (the same server and match, with fresh join tokens), whatever
-  the retry's players; once its match has ended, the key is spent: `409 allocation_key_used`. Two
+  allocated, and the same players in any order, returns that allocation (the same server and
+  match, with fresh join tokens); other players, or a match that ended, get
+  `409 allocation_key_used` (security review: a key alone gave its players' join tokens). Two
   allocations with one key at once make one match: the second waits on the unique index, then
   reads the first's.
 - **Join tokens**: one per player, signed with the server's secret, holding the match, the player
@@ -247,12 +255,12 @@ The routes are in [The HTTP API](#the-http-api). What they do:
 - **The sweeper**, `game-server:sweep`, every five seconds `on_one_runner()`: for each live server
   with `healthy_until < now`, one conditional `UPDATE` to `unhealthy` (on the same condition, so a
   heartbeat that committed first wins), and in the same transaction its `allocated` matches become
-  `abandoned`; `MatchAbandoned { reason: ServerUnhealthy }` for each after commit, as the match's
-  organization. Two sweepers at once mark each server once.
+  `abandoned`; `MatchAbandoned { reason: ServerUnhealthy }` for each, through the outbox, as the
+  match's organization. Two sweepers at once mark each server once.
 - **A result**, `POST {path}/matches/{match}/result`: inserts the `match_results` row first
   (unique on the match id), then ends the match (`allocated` to `completed`) and frees its slot
-  (`matches = matches − 1`, `allocated` to `ready` at 0), in one transaction, then
-  `MatchCompleted` after commit. **Reported twice, applied once**: the second report answers
+  (`matches = matches − 1`, `allocated` to `ready` at 0), and writes `MatchCompleted` to the
+  outbox, in one transaction. **Reported twice, applied once**: the second report answers
   `200` with `recorded: false` and the first's result. A match of another server is `404
   unknown_match`; an abandoned one is `409 match_ended` (its players were handed back).
 - **`then_shutdown`** in the result's body puts the server in `shutdown` in the same transaction,
@@ -262,8 +270,8 @@ The routes are in [The HTTP API](#the-http-api). What they do:
 - **Deregister**, `DELETE {path}/servers/{server}`: `shutdown`, and its `allocated` matches are
   abandoned with `MatchAbandoned { reason: ServerShutdown }`.
 - **`game-server:prune`**, daily `on_one_runner()`: deletes servers that ended more than
-  `GAME_SERVER_PRUNE_AFTER_DAYS` ago, and their labels, 1,000 a statement. Matches and results
-  stay.
+  `GAME_SERVER_PRUNE_AFTER_DAYS` ago, and their labels, 1,000 a statement, and the outbox's events
+  published before then. Matches and results stay.
 - A result's placements name the match's players, each once, at places 1 or more (ties share a
   place); scores name the match's players; stats are any JSON up to 16 KB.
 
@@ -277,11 +285,16 @@ Placement { player: String, place: u32 }                                        
 
 | Event | Fields | When |
 | --- | --- | --- |
-| `MatchCompleted` | `game_match: GameMatch`, `result: MatchResult` | once per match, after the result's commit |
-| `MatchAbandoned` | `game_match: GameMatch`, `reason: AbandonReason` (`ServerUnhealthy`, `ServerShutdown`) | once per match, after the commit that ended it |
+| `MatchCompleted` | `game_match: GameMatch`, `result: MatchResult` | at least once per match, once the result's commit is in |
+| `MatchAbandoned` | `game_match: GameMatch`, `reason: AbandonReason` (`ServerUnhealthy`, `ServerShutdown`) | at least once per match, once the commit that ended it is in |
+
+At least once (owner's decision, security review), as laravel-shop's `shop_outbox`: the event is a
+`game_server_outbox` row written in the transaction that ended the match, published after the
+commit, and again by the `game-server:outbox` tick (every second) after a crash or a listener's
+failure, once its 60 s lease runs out. A match ends once, so `match_id` is unique there.
 
 Both carry the organization in `game_match.organization_id`, and their listeners run in it. Neither
-carries a token or secret. A listener keys its work by `game_match.id`: laravel-leaderboard and
+carries a token or secret. A listener keys its work by `game_match.id`, the same on each delivery: laravel-leaderboard and
 laravel-matchmaking will listen to `MatchCompleted` (each behind its own feature, later), and this
 crate depends on neither.
 
@@ -307,11 +320,11 @@ laravel_game_server::testing::sweep().await                                   //
 ### Organizations (feature `organization`, foundation ✓)
 
 Fleet keys, servers, matches and results belong to an organization (`0` without the feature). A
-key belongs to the organization current when it was issued (`0` outside one); a server to its
+key belongs to the organization current when it was issued (refused outside one); a server to its
 key's organization; a match to the organization current at `allocate`, which only sees that
 organization's servers. The match servers' routes run as the server's organization, so its
-matches, results and events are that organization's and nothing it sends can change it. The sweeper runs across organizations and
-dispatches each `MatchAbandoned` as its match's organization. With the feature,
+matches, results and events are that organization's and nothing it sends can change it. The
+sweeper runs across organizations and dispatches each `MatchAbandoned` as its match's organization. With the feature,
 laravel-organization 0.2's guard covers the four models (`#[belongs_to_organization]`), and the
 crate's own writes name their organization.
 
@@ -358,8 +371,9 @@ Error        {message, error, ..fields}          // 401, 404, 409, 410, 422, 429
 ```
 
 - **Registered** is the only answer with `token` and `signing_secret`: keep them in memory.
-- **Rate limits**: `GAME_SERVER_REGISTRATIONS_PER_MINUTE` per client IP on registration (before
-  the key is checked), `GAME_SERVER_REQUESTS_PER_MINUTE` per server on the rest, `429` past them.
+- **Rate limits**: `GAME_SERVER_REGISTRATIONS_PER_MINUTE` per fleet key on registration (once the
+  key is checked, so requests without it can't spend the servers' minute: security review),
+  `GAME_SERVER_REQUESTS_PER_MINUTE` per server on the rest, `429` past them.
   The limits need a shared cache store (`database` or `redis`) on several app servers.
 - `{server}` in a path must be the token's server, else `401 unknown_server_token`.
 - **A join token** is `v1.<payload>.<signature>`: `payload` is base64url (no padding) of the JSON
@@ -458,8 +472,11 @@ logic without an app.
   condition fails; a sweep that commits first makes the heartbeat find no live row, and the server
   registers again. The sweeper never frees a server that just beat.
 - **Results**: the insert is unique on the match id, and the match's state change is conditional,
-  so a result reported twice, or on two app servers at once, is applied once. `MatchCompleted`
-  fires after commit, once.
+  so a result reported twice, or on two app servers at once, is applied once, and its
+  `MatchCompleted` row written once.
+- **The outbox**: each publisher claims a row with one conditional `UPDATE` (unpublished and its
+  lease free), so the tick on every app server at once sends each event once while its publisher
+  lives.
 - **`then_shutdown`** locks the server's row in the result's transaction, so an allocation either
   committed before it (and that match is abandoned with it) or skips the row.
 - **No cache lock across servers**: the database cache store's lock deadlocks on MySQL in Laravel

@@ -68,6 +68,9 @@ server.shutdown().await?;                                            // on SIGTE
 - **Heartbeats** go out every period the app gave, on a tokio task. A failed one is logged and the
   next tick sends another; the app's sweeper decides health. When the app takes the server out,
   `next_assignment` returns `Err(Error::Gone)`: register again, as a new server.
+- **`Draining`** is `state()` once the server's fleet key is revoked: it gets no new match, and
+  its matches go on to their reports. With its last match reported, it's `Shutdown` and
+  `next_assignment` returns `Ok(None)`; register again with a new key if it should go on.
 - **`verify_join`** checks the token's HMAC signature with this server's secret and its expiry
   without calling the app. For a match a heartbeat hasn't brought yet, it sends one at once;
   players who arrive together share it, and such heartbeats are a second apart at least, so a
@@ -121,6 +124,8 @@ which rustls deprecates for it). With both features on, aws-lc-rs is used.
 Either way the provider is given to this crate's HTTP client alone: nothing is installed for the
 process, so a game that uses rustls elsewhere chooses its own. The app's certificate is checked
 against the system's CA certificates: install them (`ca-certificates`) in the server's image, or
-`register` is `Error::Invalid` saying so.
+`register` is `Error::Invalid` saying so. Give an `https://` API URL outside local tests: over
+`http://` the fleet key, the server token and the signing secret cross the network in the clear.
+A redirect to another host, port or scheme doesn't take the key or the token along.
 
 MIT licensed.

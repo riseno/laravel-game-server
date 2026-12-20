@@ -6,7 +6,10 @@ mod common;
 use std::collections::{BTreeMap, BTreeSet};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-use common::{Cluster, application, capacity, cluster, cluster_with, error, fleets, unscoped};
+use common::{
+    Cluster, ORGANIZATION, application, capacity, cluster, cluster_with, error, fleets,
+    in_organization, unscoped,
+};
 use laravel::db::{self, col, values};
 use laravel::str::Ulid;
 use laravel::testing::prelude::*;
@@ -153,7 +156,7 @@ async fn a_match_goes_to_a_ready_server_with_each_players_join_token_signed_with
     assert_eq!(row.session, json!({ "map": "dust" }));
     assert_eq!(
         (row.organization_id, row.allocation_key, row.allocated_at),
-        (0, None, now)
+        (ORGANIZATION, None, now)
     );
     let server = cluster.server(&registered).await;
     assert_eq!((server.state, server.matches), (ServerState::Allocated, 1));
@@ -366,7 +369,7 @@ async fn a_retry_with_the_allocation_key_gets_the_same_match_with_fresh_tokens()
 
     let first = allocate(&cluster, keyed(&[7, 9])).await.unwrap();
     cluster.travel_to("2026-12-19T10:00:10Z");
-    let again = allocate(&cluster, keyed(&[1, 2, 3])).await.unwrap();
+    let again = allocate(&cluster, keyed(&[9, 7])).await.unwrap();
     assert_eq!(
         (again.match_id, again.server_id),
         (first.match_id, first.server_id)
@@ -374,7 +377,7 @@ async fn a_retry_with_the_allocation_key_gets_the_same_match_with_fresh_tokens()
     assert_eq!(
         again.join_tokens.keys().collect::<Vec<_>>(),
         ["7", "9"],
-        "the match's players, whatever the retry's"
+        "the match's players, given in any order"
     );
     assert_eq!(
         again.join_tokens_expire_at,
@@ -451,11 +454,11 @@ async fn two_allocations_at_once_with_one_key_make_one_match() {
         cluster.ready("eu-ranked").await,
     ];
     let allocations = cluster
-        .race(6, |i| {
+        .race(6, |_| {
             Box::pin(async move {
                 let request = AllocationRequest::new("eu")
                     .allocation_key("ticket-81")
-                    .players([i]);
+                    .players([7, 9]);
                 GameServers::allocate(request).await.unwrap()
             })
         })
@@ -522,7 +525,7 @@ fn hold(cluster: &Cluster, server: Ulid, held: Duration) -> tokio::task::JoinHan
     let app = cluster.app().clone();
     tokio::spawn(async move {
         app.scope(async || {
-            db::transaction(async |_| {
+            unscoped(db::transaction(async |_| {
                 GameServer::query()
                     .filter(GameServer::id.eq(server))
                     .lock_for_update()
@@ -530,7 +533,7 @@ fn hold(cluster: &Cluster, server: Ulid, held: Duration) -> tokio::task::JoinHan
                     .await?;
                 tokio::time::sleep(held).await;
                 Ok(())
-            })
+            }))
             .await
             .unwrap();
         })
@@ -767,7 +770,7 @@ async fn ready_server_gives_a_test_a_ready_server_that_allocation_finds() {
 
     let app = cluster.app().clone();
     let panicked = tokio::spawn(async move {
-        app.scope(async || testing::ready_server("nowhere").await)
+        app.scope(async || in_organization(async || testing::ready_server("nowhere").await).await)
             .await
     })
     .await
@@ -782,46 +785,17 @@ async fn ready_server_gives_a_test_a_ready_server_that_allocation_finds() {
 #[cfg(feature = "organization")]
 mod organizations {
     //! With laravel-organization's guard on: an allocation sees only the current organization's
-    //! servers, and outside one, organization 0's.
+    //! servers, and with none current it's refused.
 
-    use laravel::auth::{Authenticatable, RememberToken};
-    use laravel::hash::PasswordHash;
-    use laravel::model::model;
     use laravel_game_server_client::protocol::Data;
-    use laravel_organization::OrganizationServiceProvider;
-    use laravel_organization::prelude::*;
 
     use super::*;
     use crate::common::organization;
 
-    #[model]
-    #[derive(Authenticatable)]
-    pub struct User {
-        pub id: u64,
-        pub name: String,
-        pub email: String,
-        #[serde(skip)]
-        pub password: PasswordHash,
-        #[serde(skip)]
-        pub remember_token: Option<RememberToken>,
-        pub created_at: Timestamp,
-        pub updated_at: Timestamp,
-    }
-
-    impl HasOrganizations for User {}
-
     #[tokio::test]
     async fn an_allocation_takes_only_the_current_organizations_servers() {
         let (bow, leith) = (organization(1, "Bow"), organization(2, "Leith"));
-        let cluster = cluster_with(1, |url, _| {
-            application(url)
-                .with_env("ORGANIZATION_PROJECTS", "false")
-                .with_providers(|providers| {
-                    providers.add(OrganizationServiceProvider::<User>::new());
-                    providers.add(fleets());
-                })
-        })
-        .await;
+        let cluster = cluster(1).await;
         // A server of `organization`'s, registered and ready over HTTP, as a match server would.
         let ready_in = async |organization: &laravel_organization::Organization| {
             let key = cluster
@@ -853,7 +827,7 @@ mod organizations {
         };
         let bows = ready_in(&bow).await;
         let leiths = ready_in(&leith).await;
-        let none = cluster.ready("eu-ranked").await;
+        cluster.ready("eu-ranked").await;
         let keyed = || {
             AllocationRequest::new("eu")
                 .allocation_key("ticket-1")
@@ -881,9 +855,19 @@ mod organizations {
         );
         let leith_match = in_organization(&leith, keyed()).await.unwrap();
         assert_eq!(leith_match.server_id, leiths, "one key per organization");
-        let outside = allocate(&cluster, keyed()).await.unwrap();
-        assert_eq!(outside.server_id, id(&none), "organization 0's");
-        for (allocation, organization_id) in [(bow_match, 1), (leith_match, 2), (outside, 0)] {
+        let outside = cluster
+            .app()
+            .scope(async || GameServers::allocate(keyed()).await)
+            .await
+            .unwrap_err();
+        assert_eq!(error(&outside).code(), "game_server_misconfigured");
+        assert!(
+            outside
+                .to_string()
+                .starts_with("GameServers::allocate(..) ran with no organization current"),
+            "{outside}"
+        );
+        for (allocation, organization_id) in [(bow_match, 1), (leith_match, 2)] {
             assert_eq!(
                 cluster
                     .game_match(allocation.match_id)

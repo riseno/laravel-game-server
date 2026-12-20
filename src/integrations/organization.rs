@@ -1,22 +1,31 @@
 //! The `organization` feature: each laravel-organization `Organization` has fleet keys, servers,
 //! matches and results of its own. Without the feature, everything is organization `0`.
 
+use laravel::model::Hooks;
 #[cfg(feature = "organization")]
-use laravel::model::Changes;
-use laravel::model::{Draft, Hooks};
+use laravel::model::{Changes, Draft};
 
-use crate::{FleetKey, GameMatch, GameServer, MatchResult};
+use crate::{Error, FleetKey, GameMatch, GameServer, MatchResult};
 
-/// The current organization's id, or `0` outside one.
+/// The current organization's id for `call`, or `Config` outside one: with the feature every key
+/// and match is an organization's, so a call that lost its organization fails rather than act in
+/// none.
 #[cfg(feature = "organization")]
-pub(crate) fn current_organization() -> i64 {
-    laravel_organization::Organization::current().map_or(0, |organization| organization.id)
+pub(crate) fn current_organization(call: &str) -> Result<i64, Error> {
+    laravel_organization::Organization::current()
+        .map(|organization| organization.id)
+        .ok_or_else(|| {
+            Error::config(
+                call,
+                "ran with no organization current: run it inside organization.execute(..), or on a route behind laravel-organization's IdentifyOrganization",
+            )
+        })
 }
 
 /// `0`: without the `organization` feature there's one set of everything.
 #[cfg(not(feature = "organization"))]
-pub(crate) const fn current_organization() -> i64 {
-    0
+pub(crate) fn current_organization(_: &str) -> Result<i64, Error> {
+    Ok(0)
 }
 
 /// Runs `work`, which names its organization itself, past laravel-organization's guard: the match
@@ -34,19 +43,16 @@ pub(crate) async fn unscoped<F: IntoFuture>(work: F) -> F::Output {
 }
 
 // With the feature, `#[belongs_to_organization]` makes the tables known to laravel-organization's
-// guard, and its hooks, called last as it asks, check an app's own writes through the models.
+// guard, and its hooks check an app's own writes through the models. Without it, every row is
+// organization 0, the column's default.
 macro_rules! hooks {
     ($($model:ty),*) => {$(
-        /// A new one belongs to the current organization, unless the create names one. With the
-        /// `organization` feature, a write to another organization's row is refused.
+        /// With the `organization` feature, a new one belongs to the current organization, unless
+        /// the create names one, and a write to another organization's row is refused.
         impl Hooks for $model {
+            #[cfg(feature = "organization")]
             async fn creating(draft: &mut Draft<Self>) -> laravel::Result<()> {
-                if draft.get(Self::organization_id).is_none() {
-                    draft.set(Self::organization_id, current_organization());
-                }
-                #[cfg(feature = "organization")]
-                laravel_organization::hooks::creating(draft)?;
-                Ok(())
+                laravel_organization::hooks::creating(draft)
             }
 
             #[cfg(feature = "organization")]

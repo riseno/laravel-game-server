@@ -88,6 +88,58 @@ async fn a_registration_the_app_would_refuse_is_refused_before_anything_is_sent(
     }
 }
 
+/// A one-request HTTP server on a local port: it answers `answer` and hands back the request's
+/// head, lower-cased.
+fn answering(answer: String) -> (u16, std::thread::JoinHandle<String>) {
+    use std::io::{Read, Write};
+
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let served = std::thread::spawn(move || {
+        let (mut stream, _) = listener.accept().unwrap();
+        let mut head = Vec::new();
+        let mut byte = [0];
+        while !head.ends_with(b"\r\n\r\n") && stream.read(&mut byte).unwrap() == 1 {
+            head.push(byte[0]);
+        }
+        stream.write_all(answer.as_bytes()).unwrap();
+        String::from_utf8(head).unwrap().to_lowercase()
+    });
+    (port, served)
+}
+
+#[tokio::test]
+async fn a_redirect_to_another_host_doesnt_take_the_fleet_key_along() {
+    let (elsewhere, seen_elsewhere) =
+        answering("HTTP/1.1 500 Internal Server Error\r\ncontent-length: 0\r\n\r\n".to_owned());
+    let (app, seen_by_app) = answering(format!(
+        "HTTP/1.1 307 Temporary Redirect\r\nlocation: http://127.0.0.1:{elsewhere}/game/servers\r\ncontent-length: 0\r\n\r\n"
+    ));
+
+    let error = GameServer::register(registration(&format!("http://127.0.0.1:{app}/game")))
+        .await
+        .unwrap_err();
+    assert!(matches!(error, Error::Http(_)), "{error:?}");
+    let (seen_by_app, seen_elsewhere) =
+        (seen_by_app.join().unwrap(), seen_elsewhere.join().unwrap());
+    assert!(
+        seen_by_app.contains("authorization: bearer 01k7xrwx0e4cmfrgz8f5t0xfjn|the fleet key"),
+        "{seen_by_app}"
+    );
+    assert!(
+        seen_elsewhere.starts_with("post /game/servers"),
+        "{seen_elsewhere}"
+    );
+    assert!(
+        !seen_elsewhere.contains("authorization"),
+        "{seen_elsewhere}"
+    );
+    assert!(
+        !seen_elsewhere.contains("the fleet key"),
+        "{seen_elsewhere}"
+    );
+}
+
 #[tokio::test]
 async fn a_server_speaks_https_without_installing_a_provider_for_the_process() {
     for url in [nowhere(), nowhere().replace("http:", "https:")] {

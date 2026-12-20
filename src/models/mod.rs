@@ -13,7 +13,7 @@ mod match_result;
 
 pub use allocation::{Allocation, AllocationRequest, GameServers};
 pub use fleet::Fleet;
-pub use fleet_key::{FleetKey, NewFleetKey};
+pub use fleet_key::{FleetKey, NewFleetKey, PendingRevoke, Revoked};
 pub use game_match::{GameMatch, MatchState};
 pub use game_server::{GameServer, ServerState};
 pub use laravel_game_server_client::protocol::{Placement, Team};

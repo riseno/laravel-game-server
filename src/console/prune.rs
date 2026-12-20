@@ -1,5 +1,6 @@
 //! `game-server:prune`, daily with `on_one_runner()`: servers that ended more than
-//! `GAME_SERVER_PRUNE_AFTER_DAYS` ago, and their labels, are deleted. Matches and results stay.
+//! `GAME_SERVER_PRUNE_AFTER_DAYS` ago, and their labels, are deleted, and so are the events the
+//! outbox published that long ago. Matches and results stay.
 
 use laravel::console::{Console, clap};
 use laravel::container::Registrar;
@@ -14,7 +15,8 @@ use crate::{GameServer, GameServerConfig};
 /// How many servers one statement deletes.
 const AT_ONCE: u64 = 1_000;
 
-/// Delete the servers that ended more than GAME_SERVER_PRUNE_AFTER_DAYS ago, and their labels.
+/// Delete the servers that ended more than GAME_SERVER_PRUNE_AFTER_DAYS ago and their labels, and
+/// the events published that long ago.
 #[derive(clap::Parser)]
 #[command(name = "game-server:prune")]
 pub(crate) struct PruneCommand;
@@ -48,8 +50,23 @@ impl PruneCommand {
             }))
             .await?;
         }
+        let mut events = 0;
+        loop {
+            let ids: Vec<i64> = db::table("game_server_outbox")
+                .filter(col("published_at").lt(before))
+                .limit(AT_ONCE)
+                .pluck("id")
+                .await?;
+            if ids.is_empty() {
+                break;
+            }
+            events += db::table("game_server_outbox")
+                .filter(col("id").is_in(ids))
+                .delete()
+                .await?;
+        }
         console.info(format!(
-            "Pruned {pruned} servers that ended more than {days} days ago."
+            "Pruned {pruned} servers that ended and {events} events published more than {days} days ago."
         ));
         Ok(())
     }
