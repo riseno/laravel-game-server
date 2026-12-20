@@ -7,9 +7,6 @@ match server checks without calling the app, a sweeper for servers that stop bea
 results with a `MatchCompleted` event. Its match-server side is
 [laravel-game-server-client](client/README.md).
 
-> Pass 1 is in progress: fleets, fleet keys, registration, `ready` and the guard are built;
-> sections marked _Step N._ come with that step.
-
 ## At a glance
 
 ```toml
@@ -18,6 +15,7 @@ laravel-game-server = "0.1"          # features: organization
 
 ```rust,no_run
 # use laravel::Application;
+# use laravel::event::{Event, listener};
 # use laravel_game_server::prelude::*;
 # async fn example(players: Vec<u64>) -> laravel::Result<()> {
 # Application::configure().with_providers(|providers| {
@@ -30,10 +28,11 @@ providers.add(                                                  // src/app.rs; t
 
 let allocation = GameServers::allocate(AllocationRequest::new("eu").players(&players)).await?;
 // allocation.address, allocation.ports["game"], allocation.join_tokens["7"]: one token per player
-
-// MatchCompleted { game_match, result } once the match server reports: placements, scores
-// MatchAbandoned { game_match, reason } when a server dies mid-match: hand its players back
 # Ok(()) }
+
+#[listener]                                                     // once the match server reports
+async fn record(event: Event<MatchCompleted>) -> laravel::Result<()> { /* event.result.placements */ Ok(()) }
+// MatchAbandoned { game_match, reason } when a server dies or leaves mid-match: hand its players back
 ```
 
 The match server (any language; in Rust, `laravel-game-server-client`) registers with the key,
@@ -133,19 +132,90 @@ POST /game/servers/{id}/ready          Authorization: Bearer <server token>
 
 ## Allocate a match
 
-_Step 2._
-
 ```rust,no_run
 # use laravel_game_server::prelude::*;
-# async fn example(players: Vec<u64>) -> laravel::Result<()> {
-let request = AllocationRequest::new("eu").label("mode", "ranked").allocation_key("ticket-81").players(&players);
+# async fn example(red: Vec<u64>, blue: Vec<u64>) -> laravel::Result<()> {
+let request = AllocationRequest::new("eu")                // a fleet's region
+    .label("mode", "ranked")                              // only servers with every label asked for
+    .allocation_key("ticket-81")                          // a retry gets the same match
+    .team("red", &red)
+    .team("blue", &blue)                                  // a team's players play in the match
+    .session(serde_json::json!({ "map": "dust" }));       // the server gets it with the match
 let allocation = GameServers::allocate(request).await?;
+for (player, token) in &allocation.join_tokens {
+    // send `player` allocation.address, allocation.ports["game"] and `token`: its own, never the map
+}
 # Ok(()) }
 ```
 
+- It takes a live server of the region (and of `.fleet(..)`, a fleet of that region) with every
+  label asked for, a heartbeat within its threshold and a free slot: the fullest first, then the
+  oldest, as Agones' Packed. One transaction writes the match, locks the server's row
+  (`FOR UPDATE SKIP LOCKED`) and claims the slot with one conditional `UPDATE`, so a slot goes to
+  one match on any number of app servers. The server gets the match on its next heartbeat.
+- **`NoServerReady`** (`503`) when no server can take it, and nothing is written: try again in a
+  moment.
+- **The allocation key** is unique in the organization. A retry while its match is allocated
+  gets that match, with fresh join tokens, whatever the retry's players; once the match ended,
+  it's `AllocationKeyUsed` (`409`). Two allocations at once with one key make one match.
+- **Players** are the app's ids, as strings of 1 to 64 characters, 1 to 1,000 a match. A player
+  given twice plays once, in the order first given. A player on two teams, two teams of one name,
+  or a session over 16 KB of JSON is `Invalid` (`422`), and so is a fleet of another region.
+- **Join tokens** are signed with the server's own secret and good for
+  `GAME_SERVER_JOIN_TOKEN_TTL_SECONDS` (`allocation.join_tokens_expire_at`). They're each
+  player's bearer credential: `Allocation`'s `Debug` hides them.
+
 ## Heartbeats, results and the sweeper
 
-_Step 3._
+```text
+POST /game/servers/{id}/heartbeat        Authorization: Bearer <server token>     every heartbeat_seconds
+200 {"data": {"state": "allocated", "matches": [{"match_id": "01K7..", "players": ["7", "9"], "teams": [], "session": {}}]}}
+
+POST /game/matches/{match_id}/result     Authorization: Bearer <server token>
+{"placements": [{"player": "7", "place": 1}, {"player": "9", "place": 2}], "scores": {"7": 30}, "stats": {}, "then_shutdown": false}
+200 {"data": {"match_id": "01K7..", "recorded": true}}
+
+DELETE /game/servers/{id}                Authorization: Bearer <server token>
+200 {"data": {"state": "shutdown", "matches": []}}
+```
+
+```rust,no_run
+use laravel::event::{Event, listener};
+use laravel_game_server::{MatchAbandoned, MatchCompleted};
+
+#[listener]
+pub async fn record(event: Event<MatchCompleted>) -> laravel::Result<()> {
+    for placement in event.result.placements.iter() { /* placement.player finished placement.place */ }
+    Ok(())
+}
+
+#[listener]
+pub async fn requeue(event: Event<MatchAbandoned>) -> laravel::Result<()> {
+    for player in event.game_match.players.iter() { /* back in the queue */ }
+    Ok(())
+}
+```
+
+- A heartbeat keeps a server healthy for its fleet's `heartbeat_every × unhealthy_after`, and
+  answers every match it has now, not only the new ones, so a lost answer loses nothing.
+- A result places every player of the match once: players who tie share a place, so place
+  no-shows last together. Scores name any of them; stats are any JSON up to 16 KB. Sent again, it
+  answers `recorded: false` and changes nothing, and `MatchCompleted` fires once. Another server's
+  match is `404 unknown_match`; an abandoned one is `409 match_ended`.
+- `"then_shutdown": true` takes the server out in the same transaction, so no match lands after
+  it; any other match it had is abandoned. With `capacity` over 1, report the others first. A
+  retry of that report, after a lost answer, is still `200 recorded: false`.
+- `DELETE` shuts the server down and abandons its matches. A server that ended has no matches.
+- `game-server:sweep` runs every five seconds on one server (keep `schedule:run` in cron every
+  minute): a server past its threshold is `unhealthy`, and its matches are abandoned with
+  `MatchAbandoned { reason: ServerUnhealthy }`. `game-server:prune` deletes, daily, the servers
+  that ended more than `GAME_SERVER_PRUNE_AFTER_DAYS` ago; matches and results stay.
+- The events fire after the commit, as the match's organization. If a listener fails, the others
+  still fire and the first error is returned (the route answers `500` with the result kept, so
+  the retry gets `recorded: false`); queue a listener whose work must not be lost
+  (`#[listener(queued)]`).
+- Laravel's input middleware trims every string of a body and turns an empty one into `null`,
+  inside `stats` too.
 
 ## When a call is refused
 
@@ -166,8 +236,24 @@ token or a secret. The reference lists them all.
 
 ## Test your app
 
-_Steps 2 and 3:_ `testing::ready_server("eu-ranked")` gives a ready server that `allocate` finds,
-and `testing::sweep()` runs the sweeper now.
+```rust,no_run
+# use laravel::time::ToSpan;
+# use laravel_game_server::prelude::*;
+# use laravel_game_server::testing;
+# async fn example(app: laravel::Application) -> laravel::Result<()> {
+let server = testing::ready_server("eu-ranked").await;       // registered and ready: 127.0.0.1:7777
+let allocation = GameServers::allocate(AllocationRequest::new("eu").players(["7"])).await?;
+assert_eq!(allocation.server_id, server.id);
+
+app.travel(16.seconds());                                     // past 5 s × 3 without a heartbeat
+testing::sweep().await;                                       // the sweeper, now: MatchAbandoned
+# Ok(()) }
+```
+
+`ready_server` goes through the same code as a registration, in the current organization, with a
+capacity of 1. `server.token` calls the match servers' routes as that server, and
+`server.signing_secret` checks a join token with the client crate's `JoinToken::verify`. A match
+server's own tests use the client crate's fake.
 
 ## Organizations
 
@@ -180,8 +266,11 @@ organization is organization `0`'s, as everything is without the feature.
 
 Allocation, heartbeats, the sweeper and results are each one conditional statement or one claim
 of a row in a transaction, so they're safe on any number of app servers; none uses a cache lock,
-which deadlocks on MySQL in Laravel Rust 0.3.0. The tests race several apps as servers on SQLite,
-PostgreSQL 16 and MySQL 8.4.
+which deadlocks on MySQL in Laravel Rust 0.3.0. Every end of a match or a server locks the
+server's row first, so an allocation either commits before a `then_shutdown` report (and its
+match is handed back with the shutdown) or skips the server. The tests race several apps as
+servers on SQLite, PostgreSQL 16 and MySQL 8.4, and run a real match server against a real app
+over HTTP.
 
 ## Testing the crate
 

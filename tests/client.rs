@@ -4,7 +4,6 @@
 mod common;
 
 use std::collections::BTreeMap;
-use std::time::Duration;
 
 use common::{Cluster, cluster, unscoped};
 use laravel::db::values;
@@ -12,37 +11,6 @@ use laravel::str::Ulid;
 use laravel_game_server::prelude::*;
 use laravel_game_server_client::protocol::ServerState as Wire;
 use laravel_game_server_client::{Error as ClientError, GameServer as MatchServer, Registration};
-
-/// Serve the cluster's first app on a free local port: the API's URL.
-async fn serve(cluster: &Cluster) -> String {
-    let port = std::net::TcpListener::bind("127.0.0.1:0")
-        .unwrap()
-        .local_addr()
-        .unwrap()
-        .port();
-    let app = cluster.app().clone();
-    tokio::spawn(async move { app.serve(("127.0.0.1", port)).await });
-    for _ in 0..250 {
-        if std::net::TcpStream::connect(("127.0.0.1", port)).is_ok() {
-            return format!("http://127.0.0.1:{port}/game");
-        }
-        tokio::time::sleep(Duration::from_millis(20)).await;
-    }
-    panic!("the app didn't start serving on port {port}");
-}
-
-/// The app's row of the match server `id`.
-async fn row(cluster: &Cluster, id: &str) -> GameServer {
-    let id: Ulid = id.parse().unwrap();
-    cluster
-        .on(0, async || {
-            unscoped(GameServer::query().filter(GameServer::id.eq(id)).first())
-                .await
-                .unwrap()
-                .expect("the server's row")
-        })
-        .await
-}
 
 /// Set the app's row of `id` to `state`, as the sweeper or a deregistration would.
 async fn end(cluster: &Cluster, id: &str, state: ServerState) {
@@ -70,7 +38,7 @@ fn registration(url: &str, key: &str) -> Registration {
 #[tokio::test]
 async fn a_match_server_registers_and_gets_ready_against_a_real_app() {
     let cluster = cluster(1).await;
-    let url = serve(&cluster).await;
+    let url = cluster.serve().await;
     let key = cluster.fleet_key("eu-ranked").await;
     let server = MatchServer::register(
         registration(&url, &key)
@@ -82,7 +50,7 @@ async fn a_match_server_registers_and_gets_ready_against_a_real_app() {
     .unwrap();
     assert_eq!(server.state(), Wire::Registering);
 
-    let stored = row(&cluster, server.id()).await;
+    let stored = cluster.row(server.id()).await;
     assert_eq!(stored.fleet, "eu-ranked");
     assert_eq!(stored.region, "eu");
     assert_eq!(stored.address, "203.0.113.7");
@@ -108,7 +76,7 @@ async fn a_match_server_registers_and_gets_ready_against_a_real_app() {
     server.ready().await.unwrap();
     assert_eq!(server.state(), Wire::Ready);
     assert!(server.assignments().is_empty());
-    let stored = row(&cluster, server.id()).await;
+    let stored = cluster.row(server.id()).await;
     assert_eq!(stored.state, ServerState::Ready);
     assert!(stored.ready_at.is_some());
     server.ready().await.unwrap();
@@ -118,7 +86,7 @@ async fn a_match_server_registers_and_gets_ready_against_a_real_app() {
 #[tokio::test]
 async fn the_apps_refusal_reaches_the_server_with_its_code_and_message() {
     let cluster = cluster(1).await;
-    let url = serve(&cluster).await;
+    let url = cluster.serve().await;
     let mut issued = cluster
         .on(0, async || FleetKey::issue("eu-ranked").await.unwrap())
         .await;
@@ -154,7 +122,7 @@ async fn the_apps_refusal_reaches_the_server_with_its_code_and_message() {
 #[tokio::test]
 async fn a_server_the_app_took_out_is_gone_and_one_that_shut_down_stays_shut_down() {
     let cluster = cluster(1).await;
-    let url = serve(&cluster).await;
+    let url = cluster.serve().await;
 
     let key = cluster.fleet_key("eu-ranked").await;
     let server = MatchServer::register(registration(&url, &key))

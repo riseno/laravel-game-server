@@ -154,7 +154,7 @@ impl Fleet {
 }
 
 /// Whether `name` is 1 to 64 of `a-z`, `0-9`, `-`, `_` and `.`: a fleet's or a region's.
-fn is_name(name: &str) -> bool {
+pub(crate) fn is_name(name: &str) -> bool {
     !name.is_empty()
         && name.len() <= 64
         && name.bytes().all(|byte| {

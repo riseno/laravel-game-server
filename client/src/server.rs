@@ -560,15 +560,10 @@ impl Http {
     }
 }
 
-/// The HTTP client: rustls on the ring provider and the platform's roots, given to reqwest rather
-/// than installed for the whole process, where the game may install its own.
+/// The HTTP client: rustls on the crate's provider and the platform's roots, given to reqwest
+/// rather than installed for the whole process, where the game may install its own.
 fn client() -> Result<reqwest::Client, Error> {
-    #[expect(
-        deprecated,
-        reason = "ring has no post-quantum key exchange; it builds without a C toolchain, as laravel-rust's own client"
-    )]
-    let provider = Arc::new(rustls::crypto::ring::default_provider());
-    let tls = rustls::ClientConfig::builder_with_provider(provider)
+    let tls = rustls::ClientConfig::builder_with_provider(Arc::new(provider()))
         .with_safe_default_protocol_versions()
         .and_then(BuilderVerifierExt::with_platform_verifier)
         .map_err(|error| {
@@ -581,6 +576,22 @@ fn client() -> Result<reqwest::Client, Error> {
         .tls_backend_preconfigured(tls)
         .timeout(TIMEOUT)
         .build()?)
+}
+
+/// aws-lc-rs, rustls's default, unless only the `ring` feature is on.
+#[cfg(feature = "aws-lc-rs")]
+fn provider() -> rustls::crypto::CryptoProvider {
+    rustls::crypto::aws_lc_rs::default_provider()
+}
+
+/// ring, for a platform where aws-lc-rs is hard to build. It has no post-quantum key exchange.
+#[cfg(all(feature = "ring", not(feature = "aws-lc-rs")))]
+fn provider() -> rustls::crypto::CryptoProvider {
+    #[expect(
+        deprecated,
+        reason = "the ring feature asks for it: rustls deprecates it for its missing post-quantum key exchange"
+    )]
+    rustls::crypto::ring::default_provider()
 }
 
 /// `api_url` with `segments` added to its path, each escaped.
@@ -664,6 +675,23 @@ mod tests {
             path(&root, &["servers"]).as_str(),
             "http://127.0.0.1:8000/servers"
         );
+    }
+
+    #[test]
+    fn https_prefers_post_quantum_key_exchange_unless_only_ring_is_on() {
+        let groups: Vec<_> = provider()
+            .kx_groups
+            .iter()
+            .map(|group| group.name())
+            .collect();
+        if cfg!(feature = "aws-lc-rs") {
+            assert_eq!(groups[0], rustls::NamedGroup::X25519MLKEM768);
+        } else {
+            assert!(
+                !groups.contains(&rustls::NamedGroup::X25519MLKEM768),
+                "{groups:?}"
+            );
+        }
     }
 
     #[test]

@@ -6,7 +6,7 @@ mod common;
 use std::collections::{BTreeMap, BTreeSet};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-use common::{Cluster, application, cluster, cluster_with, error, fleets, unscoped};
+use common::{Cluster, application, capacity, cluster, cluster_with, error, fleets, unscoped};
 use laravel::db::{self, col, values};
 use laravel::str::Ulid;
 use laravel::testing::prelude::*;
@@ -15,7 +15,7 @@ use laravel_game_server::prelude::*;
 use laravel_game_server::{Team, testing};
 use laravel_game_server_client::protocol::Registered;
 use laravel_game_server_client::{Error as ClientError, Join, JoinToken};
-use serde_json::{Value, json};
+use serde_json::json;
 
 /// `request`, allocated on instance 0.
 async fn allocate(cluster: &Cluster, request: AllocationRequest) -> laravel::Result<Allocation> {
@@ -27,24 +27,6 @@ async fn allocate(cluster: &Cluster, request: AllocationRequest) -> laravel::Res
 /// The crate's error of a refused allocation of `request`.
 async fn refused(cluster: &Cluster, request: AllocationRequest) -> Error {
     error(&allocate(cluster, request).await.unwrap_err())
-}
-
-/// A server of `fleet` registered with `body` and ready, over HTTP.
-async fn ready_with(cluster: &Cluster, fleet: &str, body: Value) -> Registered {
-    let registered = cluster.register_with(0, fleet, body).await;
-    cluster
-        .app()
-        .post(format!("/game/servers/{}/ready", registered.id))
-        .token(&registered.token)
-        .json(json!({}))
-        .await
-        .assert_ok();
-    registered
-}
-
-/// A registration's body with `capacity`.
-fn capacity(capacity: u32) -> Value {
-    json!({ "address": "203.0.113.7", "ports": { "game": 7777 }, "capacity": capacity })
 }
 
 fn id(registered: &Registered) -> Ulid {
@@ -63,17 +45,6 @@ fn clock(time: Timestamp) -> SystemTime {
 async fn matches(cluster: &Cluster) -> u64 {
     cluster
         .on(0, async || db::table("game_matches").count().await.unwrap())
-        .await
-}
-
-async fn game_match(cluster: &Cluster, id: Ulid) -> GameMatch {
-    cluster
-        .on(0, async || {
-            unscoped(GameMatch::query().filter(GameMatch::id.eq(id)).first())
-                .await
-                .unwrap()
-                .expect("the match's row")
-        })
         .await
 }
 
@@ -158,7 +129,7 @@ async fn a_match_goes_to_a_ready_server_with_each_players_join_token_signed_with
         "Debug hides the tokens: {debug}"
     );
 
-    let row = game_match(&cluster, allocation.match_id).await;
+    let row = cluster.game_match(allocation.match_id).await;
     assert_eq!(row.state, MatchState::Allocated);
     assert_eq!(row.server_id, id(&registered));
     assert_eq!(
@@ -213,7 +184,7 @@ async fn a_player_given_twice_plays_once_and_on_one_team() {
         .team("blue", [11])
         .players([11, 12, 7]);
     let allocation = allocate(&cluster, request).await.unwrap();
-    let row = game_match(&cluster, allocation.match_id).await;
+    let row = cluster.game_match(allocation.match_id).await;
     assert_eq!(row.players.0, ["7", "9", "11", "12"]);
     assert_eq!(row.teams.0[0].players, ["9", "7"]);
     assert_eq!(row.teams.0[1].players, ["11"]);
@@ -224,11 +195,11 @@ async fn a_player_given_twice_plays_once_and_on_one_team() {
 async fn the_fullest_server_gets_the_match_then_the_oldest() {
     let cluster = cluster(1).await;
     cluster.travel_to("2026-12-19T10:00:00Z");
-    let oldest = ready_with(&cluster, "eu-ranked", capacity(2)).await;
+    let oldest = cluster.ready_with("eu-ranked", capacity(2)).await;
     cluster.travel_to("2026-12-19T10:00:01Z");
-    let casual = ready_with(&cluster, "eu-casual", capacity(2)).await;
+    let casual = cluster.ready_with("eu-casual", capacity(2)).await;
     cluster.travel_to("2026-12-19T10:00:02Z");
-    let newest = ready_with(&cluster, "eu-ranked", capacity(1)).await;
+    let newest = cluster.ready_with("eu-ranked", capacity(1)).await;
     cluster.travel_to("2026-12-19T10:00:03Z");
 
     let first = allocate(
@@ -270,14 +241,13 @@ async fn the_fullest_server_gets_the_match_then_the_oldest() {
 #[tokio::test]
 async fn only_a_server_of_the_region_fleet_and_labels_asked_for_gets_the_match() {
     let cluster = cluster(1).await;
-    let ranked = ready_with(&cluster, "eu-ranked", capacity(10)).await;
-    let casual = ready_with(
-        &cluster,
+    let ranked = cluster.ready_with("eu-ranked", capacity(10)).await;
+    let casual = cluster.ready_with(
         "eu-casual",
         json!({ "address": "203.0.113.8", "ports": { "game": 7777 }, "capacity": 10, "labels": { "version": "1.4.2" } }),
     )
     .await;
-    let quick = ready_with(&cluster, "us-quick", capacity(10)).await;
+    let quick = cluster.ready_with("us-quick", capacity(10)).await;
     let server_of = async |request: AllocationRequest| {
         allocate(&cluster, request.players([7]))
             .await
@@ -422,7 +392,8 @@ async fn a_retry_with_the_allocation_key_gets_the_same_match_with_fresh_tokens()
     assert_eq!(cluster.server(&first_server).await.matches, 1, "one slot");
     assert_eq!(cluster.server(&second_server).await.matches, 0);
     assert_eq!(
-        game_match(&cluster, first.match_id)
+        cluster
+            .game_match(first.match_id)
             .await
             .allocation_key
             .as_deref(),
@@ -506,7 +477,7 @@ async fn many_allocations_at_once_on_several_app_servers_give_each_slot_once() {
     let mut servers = Vec::new();
     for slots in [2, 1, 2, 1, 1] {
         servers.push((
-            ready_with(&cluster, "eu-ranked", capacity(slots)).await,
+            cluster.ready_with("eu-ranked", capacity(slots)).await,
             slots,
         ));
     }
@@ -573,7 +544,7 @@ async fn an_allocation_skips_a_server_another_holds_rather_than_wait() {
         return; // SQLite has no row locks: one transaction writes at a time.
     }
     let cluster = cluster(2).await;
-    let fullest = ready_with(&cluster, "eu-ranked", capacity(2)).await;
+    let fullest = cluster.ready_with("eu-ranked", capacity(2)).await;
     cluster.assign(&fullest, &["1"]).await;
     let next = cluster.ready("eu-ranked").await;
 
@@ -595,7 +566,7 @@ async fn an_allocation_skips_a_server_another_holds_rather_than_wait() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn an_allocation_waits_for_a_held_server_when_no_other_is_left() {
     let cluster = cluster(2).await;
-    let only = ready_with(&cluster, "eu-ranked", capacity(2)).await;
+    let only = cluster.ready_with("eu-ranked", capacity(2)).await;
     cluster.assign(&only, &["1"]).await;
 
     let holder = hold(&cluster, id(&only), Duration::from_millis(800));
@@ -914,7 +885,8 @@ mod organizations {
         assert_eq!(outside.server_id, id(&none), "organization 0's");
         for (allocation, organization_id) in [(bow_match, 1), (leith_match, 2), (outside, 0)] {
             assert_eq!(
-                game_match(&cluster, allocation.match_id)
+                cluster
+                    .game_match(allocation.match_id)
                     .await
                     .organization_id,
                 organization_id

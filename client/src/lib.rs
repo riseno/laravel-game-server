@@ -1,5 +1,10 @@
 #![doc = include_str!("../README.md")]
 
+#[cfg(not(any(feature = "aws-lc-rs", feature = "ring")))]
+compile_error!(
+    "laravel-game-server-client needs a TLS provider: keep its default feature, aws-lc-rs, or enable ring"
+);
+
 mod error;
 mod join_token;
 pub mod protocol;

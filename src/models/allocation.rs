@@ -11,7 +11,7 @@ use laravel_game_server_client::{Join, JoinToken};
 use serde::Serialize;
 
 use crate::integrations::organization::{current_organization, unscoped};
-use crate::models::fleet::{Fleets, check_labels};
+use crate::models::fleet::{Fleets, check_labels, is_name};
 use crate::models::lifecycle::ATTEMPTS;
 use crate::{Error, GameMatch, GameServer, GameServerConfig, MatchState, ServerState};
 
@@ -541,16 +541,6 @@ impl AllocationRequest {
         }
         Ok((players, teams))
     }
-}
-
-/// Whether `name` is 1 to 64 of `a-z`, `0-9`, `-`, `_` and `.`, as boot checks a fleet's name and
-/// region.
-fn is_name(name: &str) -> bool {
-    !name.is_empty()
-        && name.len() <= 64
-        && name.bytes().all(|byte| {
-            byte.is_ascii_lowercase() || byte.is_ascii_digit() || b"-_.".contains(&byte)
-        })
 }
 
 /// Whether `text` is 1 to `most` characters with no control character: a player's id, a team's

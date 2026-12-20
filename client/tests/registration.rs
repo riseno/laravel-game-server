@@ -89,7 +89,7 @@ async fn a_registration_the_app_would_refuse_is_refused_before_anything_is_sent(
 }
 
 #[tokio::test]
-async fn a_server_speaks_https_on_ring_without_installing_a_provider_for_the_process() {
+async fn a_server_speaks_https_without_installing_a_provider_for_the_process() {
     for url in [nowhere(), nowhere().replace("http:", "https:")] {
         let error = GameServer::register(registration(&url)).await.unwrap_err();
         assert!(matches!(error, Error::Http(_)), "{error:?}");

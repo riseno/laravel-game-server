@@ -4,12 +4,10 @@
 //! happens once on any number of app servers; its events fire after the commit, as the match's
 //! organization.
 
-use std::collections::BTreeSet;
-
 use laravel::db::{self, Condition, Json, col, values};
 use laravel::str::Ulid;
 use laravel::time::Timestamp;
-use laravel_game_server_client::protocol::{Placement, ReportRequest, Reported, ServerStatus};
+use laravel_game_server_client::protocol::{ReportRequest, Reported, ServerStatus};
 
 use crate::integrations::organization::unscoped;
 use crate::models::lifecycle::ATTEMPTS;
@@ -20,9 +18,6 @@ use crate::{
 
 /// The most servers one sweep takes out: the next sweep, five seconds on, takes the rest.
 const SWEEP_AT_MOST: u64 = 500;
-
-/// The most bytes of JSON a result's stats can be.
-const LARGEST_STATS: usize = 16 * 1_024;
 
 /// Record `report` as the result of `server`'s match `match_id`, once: the match completes and
 /// its slot is free, and with `then_shutdown` the server shuts down in the same transaction, its
@@ -60,66 +55,15 @@ pub(crate) async fn report(
     Ok(reported)
 }
 
-/// The error that says what to fix in `report`, a result of `game_match`, if there's one.
+/// The error that says what to fix in `report`, a result of `game_match`, if there's one: the
+/// client crate's checks, so the app and the fake refuse the same reports.
 fn check(game_match: &GameMatch, report: &ReportRequest) -> Result<(), Error> {
-    let invalid = |reason: &str, message: String| {
+    report.check(&game_match.players).map_err(|invalid| {
         Error::invalid(
-            reason,
-            format!("POST /matches/{}/result {message}", game_match.id),
+            invalid.reason,
+            format!("POST /matches/{}/result {}", game_match.id, invalid.detail),
         )
-    };
-    let players: BTreeSet<&str> = game_match.players.iter().map(String::as_str).collect();
-    let mut placed = BTreeSet::new();
-    for Placement { player, place } in &report.placements {
-        if !players.contains(player.as_str()) {
-            return Err(invalid(
-                "A placement names a player who isn't in that match.",
-                format!(
-                    "places {player:?}, who isn't one of the match's players: place each of them once"
-                ),
-            ));
-        }
-        if !placed.insert(player.as_str()) {
-            return Err(invalid(
-                "A player is placed twice.",
-                format!("places {player:?} twice: place each of the match's players once"),
-            ));
-        }
-        if *place == 0 {
-            return Err(invalid(
-                "Places start at 1.",
-                format!(
-                    "places {player:?} at 0: give 1 for the winner, and players who tie the same place"
-                ),
-            ));
-        }
-    }
-    if let Some(player) = players.difference(&placed).next() {
-        return Err(invalid(
-            "Every player of the match needs a placement.",
-            format!(
-                "doesn't place {player:?}: place each of the match's players once, players who tie, such as no-shows, at the same place"
-            ),
-        ));
-    }
-    if let Some(player) = report
-        .scores
-        .keys()
-        .find(|player| !players.contains(player.as_str()))
-    {
-        return Err(invalid(
-            "A score names a player who isn't in that match.",
-            format!("scores {player:?}, who isn't one of the match's players: score only them"),
-        ));
-    }
-    let size = report.stats.to_string().len();
-    if size > LARGEST_STATS {
-        return Err(invalid(
-            "Those stats are too large.",
-            format!("has stats of {size} bytes as JSON: send up to {LARGEST_STATS}"),
-        ));
-    }
-    Ok(())
+    })
 }
 
 /// The transaction of a report: the completed match and the matches abandoned with the server, or

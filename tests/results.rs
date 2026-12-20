@@ -6,9 +6,8 @@ mod common;
 use std::collections::BTreeMap;
 use std::time::Duration;
 
-use common::{Cluster, cluster};
+use common::{Cluster, capacity, cluster, dispatched};
 use laravel::db::{self, Json, col, values};
-use laravel::event::{self, EventFake};
 use laravel::str::Ulid;
 use laravel::testing::TestResponse;
 use laravel::testing::prelude::*;
@@ -16,20 +15,6 @@ use laravel::time::Timestamp;
 use laravel_game_server::prelude::*;
 use laravel_game_server_client::protocol::Registered;
 use serde_json::{Value, json};
-
-/// A ready server of eu-ranked that takes `capacity` matches at once.
-async fn ready_with_capacity(cluster: &Cluster, capacity: u32) -> Registered {
-    let body = json!({ "address": "203.0.113.7", "ports": { "game": 7777 }, "capacity": capacity });
-    let server = cluster.register_with(0, "eu-ranked", body).await;
-    cluster
-        .app()
-        .post(format!("/game/servers/{}/ready", server.id))
-        .token(&server.token)
-        .json(json!({}))
-        .await
-        .assert_ok();
-    server
-}
 
 /// `POST /game/matches/{id}/result` on instance `i` with the server's token and `body`.
 async fn report(
@@ -55,18 +40,6 @@ fn seven_wins() -> Value {
     })
 }
 
-/// The match `id` as the database has it.
-async fn game_match(cluster: &Cluster, id: Ulid) -> GameMatch {
-    cluster
-        .on(0, async || {
-            common::unscoped(GameMatch::find(id))
-                .await
-                .unwrap()
-                .unwrap()
-        })
-        .await
-}
-
 /// The results the database has.
 async fn results(cluster: &Cluster) -> Vec<MatchResult> {
     cluster
@@ -76,31 +49,13 @@ async fn results(cluster: &Cluster) -> Vec<MatchResult> {
         .await
 }
 
-/// A fake of every event on each instance.
-async fn fakes(cluster: &Cluster) -> Vec<EventFake> {
-    let mut fakes = Vec::new();
-    for i in 0..cluster.apps.len() {
-        fakes.push(cluster.on(i, async || event::fake()).await);
-    }
-    fakes
-}
-
-/// The `E`s dispatched on any instance.
-fn dispatched<E: Clone + Send + Sync + 'static>(fakes: &[EventFake]) -> Vec<E> {
-    fakes
-        .iter()
-        .flat_map(|fake| fake.dispatched::<E>())
-        .map(|event| (*event).clone())
-        .collect()
-}
-
 #[tokio::test]
 async fn a_result_completes_its_match_frees_its_slot_and_fires_match_completed_once() {
     let cluster = cluster(2).await;
     cluster.travel_to("2026-12-19T10:00:00Z");
     let server = cluster.ready("eu-ranked").await;
     let match_id = cluster.assign(&server, &["7", "9"]).await;
-    let fakes = fakes(&cluster).await;
+    let fakes = cluster.fakes().await;
 
     cluster.travel_to("2026-12-19T10:05:00Z");
     report(&cluster, 1, &server, match_id, seven_wins())
@@ -111,7 +66,7 @@ async fn a_result_completes_its_match_frees_its_slot_and_fires_match_completed_o
         );
 
     let at: Timestamp = "2026-12-19T10:05:00Z".parse().unwrap();
-    let completed = game_match(&cluster, match_id).await;
+    let completed = cluster.game_match(match_id).await;
     assert_eq!(
         (completed.state, completed.ended_at),
         (MatchState::Completed, Some(at))
@@ -175,7 +130,7 @@ async fn a_result_completes_its_match_frees_its_slot_and_fires_match_completed_o
 #[tokio::test]
 async fn a_server_with_room_for_two_stays_allocated_until_its_last_match_ends() {
     let cluster = cluster(1).await;
-    let server = ready_with_capacity(&cluster, 2).await;
+    let server = cluster.ready_with("eu-ranked", capacity(2)).await;
     let first = cluster.assign(&server, &["7", "9"]).await;
     let second = cluster.assign(&server, &["7", "9"]).await;
 
@@ -201,10 +156,10 @@ async fn a_server_with_room_for_two_stays_allocated_until_its_last_match_ends() 
 #[tokio::test]
 async fn a_result_reported_twice_is_applied_once() {
     let cluster = cluster(2).await;
-    let server = ready_with_capacity(&cluster, 2).await;
+    let server = cluster.ready_with("eu-ranked", capacity(2)).await;
     let match_id = cluster.assign(&server, &["7", "9"]).await;
     cluster.assign(&server, &["12"]).await;
-    let fakes = fakes(&cluster).await;
+    let fakes = cluster.fakes().await;
     report(&cluster, 0, &server, match_id, seven_wins())
         .await
         .assert_ok();
@@ -234,11 +189,11 @@ async fn a_result_reported_twice_is_applied_once() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_result_reported_on_several_app_servers_at_once_is_applied_once() {
     let cluster = cluster(4).await;
-    let server = ready_with_capacity(&cluster, 3).await;
+    let server = cluster.ready_with("eu-ranked", capacity(3)).await;
     let match_id = cluster.assign(&server, &["7", "9"]).await;
     cluster.assign(&server, &["12"]).await;
     cluster.assign(&server, &["21"]).await;
-    let fakes = fakes(&cluster).await;
+    let fakes = cluster.fakes().await;
 
     let answers = cluster
         .race(12, |i| {
@@ -281,7 +236,7 @@ async fn an_abandoned_matchs_result_is_refused_and_writes_nothing() {
         .await
         .assert_ok();
 
-    let fakes = fakes(&cluster).await;
+    let fakes = cluster.fakes().await;
     report(&cluster, 0, &server, match_id, seven_wins())
         .await
         .assert_status(409)
@@ -293,7 +248,7 @@ async fn an_abandoned_matchs_result_is_refused_and_writes_nothing() {
         }));
     assert!(results(&cluster).await.is_empty(), "the result rolled back");
     assert_eq!(
-        game_match(&cluster, match_id).await.state,
+        cluster.game_match(match_id).await.state,
         MatchState::Abandoned
     );
     assert!(dispatched::<MatchCompleted>(&fakes).is_empty());
@@ -329,7 +284,7 @@ async fn a_match_that_isnt_the_servers_is_unknown_to_it() {
         .assert_unauthorized();
     assert!(results(&cluster).await.is_empty());
     assert_eq!(
-        game_match(&cluster, others).await.state,
+        cluster.game_match(others).await.state,
         MatchState::Allocated
     );
 }
@@ -402,7 +357,7 @@ async fn a_result_that_cant_be_the_matchs_is_refused_before_anything_is_written(
     }
     assert!(results(&cluster).await.is_empty());
     assert_eq!(
-        game_match(&cluster, match_id).await.state,
+        cluster.game_match(match_id).await.state,
         MatchState::Allocated
     );
 
@@ -422,10 +377,10 @@ async fn a_result_that_cant_be_the_matchs_is_refused_before_anything_is_written(
 async fn then_shutdown_takes_the_server_out_with_its_report_and_hands_its_other_match_back() {
     let cluster = cluster(2).await;
     cluster.travel_to("2026-12-19T10:00:00Z");
-    let server = ready_with_capacity(&cluster, 2).await;
+    let server = cluster.ready_with("eu-ranked", capacity(2)).await;
     let reported = cluster.assign(&server, &["7", "9"]).await;
     let other = cluster.assign(&server, &["12"]).await;
-    let fakes = fakes(&cluster).await;
+    let fakes = cluster.fakes().await;
 
     cluster.travel_to("2026-12-19T10:05:00Z");
     let mut last = seven_wins();
@@ -442,10 +397,10 @@ async fn then_shutdown_takes_the_server_out_with_its_report_and_hands_its_other_
         (ServerState::Shutdown, 0, Some(at))
     );
     assert_eq!(
-        game_match(&cluster, reported).await.state,
+        cluster.game_match(reported).await.state,
         MatchState::Completed
     );
-    let abandoned = game_match(&cluster, other).await;
+    let abandoned = cluster.game_match(other).await;
     assert_eq!(
         (abandoned.state, abandoned.ended_at),
         (MatchState::Abandoned, Some(at))

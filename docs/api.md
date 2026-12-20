@@ -1,8 +1,7 @@
 # Reference
 
-Everything public in `laravel-game-server` and the HTTP API its match servers speak. The match
-server's crate, `laravel-game-server-client`, has its own docs (`client/README.md` and rustdoc).
-Pass 1 is in progress: rows marked _Step N._ come with that step.
+Everything public in `laravel-game-server`, the HTTP API its match servers speak, and the match
+server's crate, `laravel-game-server-client` (its guide is `client/README.md`).
 
 ## Setup
 
@@ -43,20 +42,31 @@ Fleet .region(region) .label(key, value) .heartbeat_every(span) .unhealthy_after
 | `GameMatch`, `MatchState` | Model of `game_matches`; `Allocated`, `Completed`, `Abandoned` |
 | `MatchResult` | Model of `match_results`: `placements`, `scores`, `stats` |
 | `Team`, `Placement` | The client crate's, re-exported |
-| `GameServers::allocate(AllocationRequest).await -> Allocation` | _Step 2._ |
-| `AllocationRequest::new(region)` `.fleet` `.label` `.allocation_key` `.players` `.team` `.session` | _Step 2._ |
-| `Allocation { match_id, server_id, fleet, region, address, ports, join_tokens, join_tokens_expire_at }` | _Step 2._ |
-| `testing::ready_server(fleet).await -> TestServer { id, token, signing_secret }` | _Step 2._ |
-| `testing::sweep().await` | _Step 3._ |
-| `MatchCompleted { game_match, result }`, `MatchAbandoned { game_match, reason }`, `AbandonReason` | The events; dispatched by step 3 |
+| `GameServers::allocate(AllocationRequest).await -> Allocation` | A match on a live, healthy server of the request with a free slot, fullest first, then oldest; `NoServerReady` when there's none, with nothing written |
+| `AllocationRequest::new(region)` `.fleet` `.label` `.allocation_key` `.players` `.team` `.session` | What the match needs; a retry with the allocation key gets the same match while it lasts |
+| `Allocation { match_id, server_id, fleet, region, address, ports, join_tokens, join_tokens_expire_at }` | Where the match got, and each player's join token; `Serialize`, and `Debug` hides the tokens |
+| `testing::ready_server(fleet).await -> TestServer { id, token, signing_secret }` | A registered, ready server at `127.0.0.1:7777`, capacity 1, in the current organization; `Debug` hides the token and the secret |
+| `testing::sweep().await` | The sweeper, now; it panics with what failed |
+| `MatchCompleted { game_match, result }` | Fired once a match's result is in, after the commit, as the match's organization |
+| `MatchAbandoned { game_match, reason }`, `AbandonReason` | Fired once for each match whose server ended before its result: `ServerUnhealthy` (swept) or `ServerShutdown` (`DELETE`, or another match's `then_shutdown`) |
+
+An allocation's region and fleet are names, as a fleet's; its labels as a fleet's; 1 to 1,000
+players once deduplicated (in the order first given, by `players` or `team`), each 1 to 64
+characters with no control character; an allocation key of 1 to 128 such characters; teams named
+1 to 64 such characters, each name once, a player on one team at most; a session of up to 16,384
+bytes of JSON; a fleet of the request's region. Anything else is `Invalid`, before anything is
+read or written.
 
 ## Commands
 
 | Command | Schedule | What it does |
 | --- | --- | --- |
 | `game-server:fleet-key <fleet> [--revoke <id>] [--organization <id>]` | | Issues a key and prints it once, or revokes one |
-| `game-server:sweep` | every five seconds, on one runner | _Step 3._ |
-| `game-server:prune` | daily, on one runner | _Step 3._ |
+| `game-server:sweep` | every five seconds, on one runner | Takes out up to 500 live servers past their threshold (`unhealthy`) and abandons their matches; prints `N servers missed their heartbeats and are unhealthy; M of their matches were abandoned.` |
+| `game-server:prune` | daily, on one runner | Deletes, 1,000 at a time, the servers that ended more than `GAME_SERVER_PRUNE_AFTER_DAYS` ago and their labels; matches and results stay. Prints `Pruned N servers that ended more than D days ago.` |
+
+The schedule needs `schedule:run` in cron every minute; it repeats the sweep every five seconds
+for the rest of the minute.
 
 ## The HTTP API
 
@@ -66,13 +76,24 @@ Under `GAME_SERVER_PATH`, outside the `web` group, JSON in and out, every answer
 | --- | --- | --- | --- |
 | `POST /servers` | fleet key | `{address, ports, capacity?, labels?}` | `201 {data: {id, token, signing_secret, fleet, region, labels, capacity, state, heartbeat_seconds, unhealthy_after}}` |
 | `POST /servers/{server}/ready` | server token | `{}` | `200 {data: {state, matches}}` |
-| `POST /servers/{server}/heartbeat` | server token | `{}` | _Step 3._ |
-| `DELETE /servers/{server}` | server token | | _Step 3._ |
-| `POST /matches/{match}/result` | server token | `{placements, scores?, stats?, then_shutdown?}` | _Step 3._ |
+| `POST /servers/{server}/heartbeat` | server token | `{}` | `200 {data: {state, matches}}`, every match it has now |
+| `DELETE /servers/{server}` | server token | | `200 {data: {state: shutdown, matches: []}}`; its matches are abandoned |
+| `POST /matches/{match}/result` | server token | `{placements: [{player, place}], scores?, stats?, then_shutdown?}` | `200 {data: {match_id, recorded}}`; `recorded: false` for a repeat, which changes nothing |
 
 A registration's `address` is 1 to 253 characters with no space; `ports` 1 to 16, each name 1 to
 32 of `a-z`, `0-9`, `-`, each port 1 to 65535; `capacity` 1 to 100 (1 without it); `labels` as a
 fleet's, up to 32 with the fleet's, none of the fleet's keys.
+
+A result places every player of the match exactly once, at places from 1 (players who tie share
+one); `scores` are whole numbers of the match's players; `stats` any JSON up to 16,384 bytes. With
+`then_shutdown`, the server is `shutdown` in the result's transaction and its other matches are
+abandoned. A match of another server, or an id that isn't one, is `404`; an abandoned match `409`.
+A route of a server that isn't live is `410 server_gone {state}`, apart from the result's route,
+so a retry of a server's last report still gets `recorded: false`.
+
+A join token is `v1.<payload>.<signature>`: `payload` is base64url (no padding) of the JSON
+`{"m": match_id, "p": player, "x": expiry as Unix seconds}`, and `signature` base64url of
+HMAC-SHA256 over `v1.<payload>`, keyed with the server's `signing_secret` as UTF-8 bytes.
 
 ## Errors
 
@@ -101,3 +122,43 @@ shape) and `429` (a rate limit) are JSON on the match servers' routes too.
 | `game_server_labels` | `id`, `server_id`, `key`, `value` | unique `(server_id, key)`, `(key, value, server_id)` |
 | `game_matches` | `id` ULID, `organization_id`, `allocation_key`, `server_id`, `fleet`, `region`, `players` JSON, `teams` JSON, `session` JSON, `state`, `allocated_at`, `ended_at`, timestamps | unique `(organization_id, allocation_key)`, `(server_id, state)` |
 | `match_results` | `id`, `organization_id`, `match_id` ULID, `server_id`, `placements` JSON, `scores` JSON, `stats` JSON, timestamps | unique `(match_id)` |
+
+## The match server's crate
+
+`laravel-game-server-client`: no Laravel dependency; `use laravel_game_server_client::prelude::*;`.
+
+| Item | What it is |
+| --- | --- |
+| `GameServer::register(Registration).await -> GameServer` | Checks the registration as the app would, registers, and starts the heartbeats on a tokio task |
+| `Registration::new(api_url, fleet_key)` `.address` `.port(name, port)` `.label(key, value)` `.capacity(n)` | What the server tells the app; `Debug` hides the key |
+| `server.id()`, `server.state()`, `server.assignments()` | As the app last answered; `assignments()` oldest first |
+| `server.ready().await` | It can take a match |
+| `server.next_assignment().await -> Option<Assignment>` | Each match the app allocates here, once; `None` after a shutdown |
+| `server.verify_join(token).await -> Join { match_id, player, expires_at }` | The token checked with the server's secret and clock, and its match one of the server's: one heartbeat at once for a match it doesn't know yet, shared and a second apart at least |
+| `server.report(&assignment)` `.place(player, place)` `.place_team(team, place)` `.score(player, n)` `.stats(json)` `.then_shutdown()` `.await` | A `PendingReport`; safe to retry |
+| `server.shutdown().await` | Deregisters and stops the heartbeats; `Ok` again after a shutdown |
+| `GameServer: Clone + Send + Sync` | Clones share one registration; the heartbeats stop with the last one |
+| `GameServer::fake() -> (GameServer, FakeApp)` | A ready server on a fake app, the same code above HTTP |
+| `FakeApp` `.assign(Assignment)` `.join_token(match_id, player)` `.expired_join_token(..)` `.report(match_id) -> Option<ReportRequest>` `.take_out()` | The fake's side: it answers and refuses as the app does |
+| `Assignment::new(players)` `.team(name, players)` `.session(json)` | A match for the fake, with a ULID-shaped id |
+| `JoinToken::sign(secret, &Join)`, `JoinToken::verify(secret, token, now) -> Join` | The token format above, both ends |
+| `ReportRequest::check(players) -> Result<(), InvalidReport { reason, detail }>` | The app's checks of a result, shared with the fake |
+| `protocol::{Data, RegisterRequest, Registered, ServerStatus, Assignment, Team, ReportRequest, Placement, Reported, ServerState, ErrorBody}` | Every body of the HTTP API, which the app serializes too |
+
+| `Error` | When |
+| --- | --- |
+| `Refused { status, code, message }` | The app refused the request with its JSON body: `code` is its `error` |
+| `Gone` | The app took the server out (`410`): register again |
+| `InvalidJoinToken` | Not a token this server's secret signed |
+| `JoinTokenExpired { match_id, player }` | Signed here, but expired |
+| `UnknownMatch { match_id }` | Signed here, for a match that isn't the server's |
+| `ShutDown` | After `shutdown()` or a `then_shutdown` report |
+| `Invalid(message)` | A registration the app would refuse, a `place_team` of a team the match doesn't have, or a machine without CA certificates |
+| `Http(reqwest::Error)` | The app couldn't be reached, or answered without its JSON body |
+
+| Feature | Default | What it does |
+| --- | --- | --- |
+| `aws-lc-rs` | on | HTTPS on rustls's aws-lc-rs provider, post-quantum key exchange first; needs a C compiler to build |
+| `ring` | off | HTTPS on ring, for a platform where aws-lc-rs is hard to build; used only without `aws-lc-rs` |
+
+Requests time out after 10 s. The provider is the client's own: none is installed for the process.

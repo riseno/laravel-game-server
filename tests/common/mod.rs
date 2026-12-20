@@ -13,8 +13,10 @@ use std::pin::Pin;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use laravel::db::{self, Json, col, values};
+use laravel::event::{self, EventFake};
 use laravel::foundation::ApplicationBuilder;
 use laravel::str::Ulid;
+use laravel::testing::TestResponse;
 use laravel::testing::prelude::*;
 use laravel::time::Timestamp;
 use laravel::time::ToSpan;
@@ -129,7 +131,12 @@ impl Cluster {
 
     /// A server of `fleet`, registered and ready over HTTP: the registration's answer.
     pub async fn ready(&self, fleet: &str) -> Registered {
-        let registered = self.register(fleet).await;
+        self.ready_with(fleet, registration()).await
+    }
+
+    /// A server of `fleet`, registered with `body` and ready over HTTP: the registration's answer.
+    pub async fn ready_with(&self, fleet: &str, body: Value) -> Registered {
+        let registered = self.register_with(0, fleet, body).await;
         self.app()
             .post(format!("/game/servers/{}/ready", registered.id))
             .token(&registered.token)
@@ -139,9 +146,23 @@ impl Cluster {
         registered
     }
 
+    /// `POST /game/servers/{id}/heartbeat` on instance `i` with the server's token.
+    pub async fn heartbeat(&self, i: usize, server: &Registered) -> TestResponse {
+        self.apps[i % self.apps.len()]
+            .post(format!("/game/servers/{}/heartbeat", server.id))
+            .token(&server.token)
+            .json(json!({}))
+            .await
+    }
+
     /// The server as the database has it, in whichever organization.
     pub async fn server(&self, registered: &Registered) -> GameServer {
-        let id: Ulid = registered.id.parse().unwrap();
+        self.row(&registered.id).await
+    }
+
+    /// The server `id` as the database has it, in whichever organization.
+    pub async fn row(&self, id: &str) -> GameServer {
+        let id: Ulid = id.parse().unwrap();
         self.on(0, async || {
             unscoped(GameServer::query().filter(GameServer::id.eq(id)).first())
                 .await
@@ -151,9 +172,47 @@ impl Cluster {
         .await
     }
 
+    /// The match `id` as the database has it, in whichever organization.
+    pub async fn game_match(&self, id: Ulid) -> GameMatch {
+        self.on(0, async || {
+            unscoped(GameMatch::find(id))
+                .await
+                .unwrap()
+                .expect("the match's row")
+        })
+        .await
+    }
+
+    /// A fake of every event on each instance.
+    pub async fn fakes(&self) -> Vec<EventFake> {
+        let mut fakes = Vec::new();
+        for i in 0..self.apps.len() {
+            fakes.push(self.on(i, async || event::fake()).await);
+        }
+        fakes
+    }
+
+    /// Serve the first instance on a free local port, for a real match server: the API's URL.
+    /// `Application::serve` binds its own address, so the port is one that was free a moment ago.
+    pub async fn serve(&self) -> String {
+        let port = std::net::TcpListener::bind("127.0.0.1:0")
+            .unwrap()
+            .local_addr()
+            .unwrap()
+            .port();
+        let app = self.app().clone();
+        tokio::spawn(async move { app.serve(("127.0.0.1", port)).await });
+        for _ in 0..250 {
+            if std::net::TcpStream::connect(("127.0.0.1", port)).is_ok() {
+                return format!("http://127.0.0.1:{port}/game");
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+        panic!("the app didn't start serving on port {port}");
+    }
+
     /// A match of `players` on the server, written as an allocation leaves it, without going
-    /// through `GameServers::allocate` (step 2's), for the steps that need a match on a server:
-    /// the match row, `allocated`, and the server's slot claimed.
+    /// through `GameServers::allocate`: the match row, `allocated`, and the server's slot claimed.
     pub async fn assign(&self, registered: &Registered, players: &[&str]) -> Ulid {
         let server = self.server(registered).await;
         self.on(0, async || {
@@ -201,6 +260,20 @@ pub async fn unscoped<F: IntoFuture>(work: F) -> F::Output {
 /// A registration's body: an address and a game port.
 pub fn registration() -> Value {
     json!({ "address": "203.0.113.7", "ports": { "game": 7777 } })
+}
+
+/// A registration's body that takes `capacity` matches at once.
+pub fn capacity(capacity: u32) -> Value {
+    json!({ "address": "203.0.113.7", "ports": { "game": 7777 }, "capacity": capacity })
+}
+
+/// The `E`s dispatched on any instance.
+pub fn dispatched<E: Clone + Send + Sync + 'static>(fakes: &[EventFake]) -> Vec<E> {
+    fakes
+        .iter()
+        .flat_map(|fake| fake.dispatched::<E>())
+        .map(|event| (*event).clone())
+        .collect()
 }
 
 impl Drop for Cluster {

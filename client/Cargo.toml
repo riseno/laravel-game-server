@@ -13,13 +13,22 @@ categories = ["game-development", "network-programming", "web-programming::http-
 # Pass 1: no release until the owner approves one.
 publish = false
 
+[features]
+default = ["aws-lc-rs"]
+# rustls's default provider, with post-quantum key exchange first. Its build needs a C compiler.
+aws-lc-rs = ["rustls/aws-lc-rs"]
+# ring instead, where aws-lc-rs is hard to build: `default-features = false, features = ["ring"]`.
+# With both, aws-lc-rs is used.
+ring = ["rustls/ring"]
+
 [dependencies]
 # A join token's payload and signature.
 base64 = "0.23"
 hmac = "0.13"
-# The app's API over HTTPS. rustls with ring, as laravel-rust's own client: no C toolchain needed.
+# The app's API over HTTPS: rustls, on the provider the features pick, given to reqwest rather
+# than installed for the whole process.
 reqwest = { version = "0.13", default-features = false, features = ["json", "rustls-no-provider"] }
-rustls = { version = "0.23", default-features = false, features = ["ring", "std"] }
+rustls = { version = "0.23", default-features = false, features = ["std"] }
 # The platform's roots for the app's certificate, as reqwest's own default; already in its tree.
 rustls-platform-verifier = "0.7"
 serde = { version = "1", features = ["derive"] }

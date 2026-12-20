@@ -8,9 +8,8 @@ use std::sync::{Arc, Mutex};
 
 use common::{Cluster, application, cluster, cluster_with, fleets};
 use laravel::db::{self, col, values};
-use laravel::event::{self, Event, EventFake};
+use laravel::event::{Event, EventFake};
 use laravel::str::Ulid;
-use laravel::testing::TestResponse;
 use laravel::testing::prelude::*;
 use laravel::time::Timestamp;
 use laravel_game_server::prelude::*;
@@ -18,39 +17,9 @@ use laravel_game_server::testing;
 use laravel_game_server_client::protocol::Registered;
 use serde_json::{Value, json};
 
-/// `POST /game/servers/{id}/heartbeat` on instance `i` with the server's token.
-async fn heartbeat(cluster: &Cluster, i: usize, server: &Registered) -> TestResponse {
-    cluster.apps[i % cluster.apps.len()]
-        .post(format!("/game/servers/{}/heartbeat", server.id))
-        .token(&server.token)
-        .json(json!({}))
-        .await
-}
-
 /// The sweeper, now, on instance `i`.
 async fn sweep(cluster: &Cluster, i: usize) {
     cluster.on(i, async || testing::sweep().await).await;
-}
-
-/// The match `id` as the database has it.
-async fn game_match(cluster: &Cluster, id: Ulid) -> GameMatch {
-    cluster
-        .on(0, async || {
-            common::unscoped(GameMatch::find(id))
-                .await
-                .unwrap()
-                .unwrap()
-        })
-        .await
-}
-
-/// A fake of every event on each instance.
-async fn fakes(cluster: &Cluster) -> Vec<EventFake> {
-    let mut fakes = Vec::new();
-    for i in 0..cluster.apps.len() {
-        fakes.push(cluster.on(i, async || event::fake()).await);
-    }
-    fakes
 }
 
 /// The matches handed back on any instance, in the order each instance dispatched them.
@@ -87,10 +56,10 @@ async fn the_sweeper_takes_out_servers_that_missed_their_heartbeats_and_hands_th
         .assert_ok();
     cluster.travel_to("2026-12-19T10:00:05Z");
     let second = cluster.assign(&missed, &["12"]).await;
-    heartbeat(&cluster, 0, &on_the_line).await.assert_ok();
+    cluster.heartbeat(0, &on_the_line).await.assert_ok();
     cluster.travel_to("2026-12-19T10:00:06Z");
-    heartbeat(&cluster, 1, &beat).await.assert_ok();
-    let fakes = fakes(&cluster).await;
+    cluster.heartbeat(1, &beat).await.assert_ok();
+    let fakes = cluster.fakes().await;
 
     cluster.travel_to("2026-12-19T10:00:20Z");
     let output = cluster.apps[1].command("game-server:sweep").await;
@@ -108,7 +77,7 @@ async fn the_sweeper_takes_out_servers_that_missed_their_heartbeats_and_hands_th
         );
     }
     for id in [first, second] {
-        let abandoned = game_match(&cluster, id).await;
+        let abandoned = cluster.game_match(id).await;
         assert_eq!(
             (abandoned.state, abandoned.ended_at),
             (MatchState::Abandoned, Some(at))
@@ -129,7 +98,7 @@ async fn the_sweeper_takes_out_servers_that_missed_their_heartbeats_and_hands_th
     // shut down stays as it ended.
     assert_eq!(cluster.server(&beat).await.state, ServerState::Allocated);
     assert_eq!(
-        game_match(&cluster, beat_match).await.state,
+        cluster.game_match(beat_match).await.state,
         MatchState::Allocated
     );
     assert_eq!(
@@ -141,7 +110,8 @@ async fn the_sweeper_takes_out_servers_that_missed_their_heartbeats_and_hands_th
     assert_ne!(ended.ended_at, Some(at));
 
     // Final: its heartbeat is told to register again, and another sweep finds nothing more.
-    heartbeat(&cluster, 0, &missed)
+    cluster
+        .heartbeat(0, &missed)
         .await
         .assert_status(410)
         .assert_json_path("state", "unhealthy");
@@ -169,9 +139,9 @@ async fn a_server_that_beat_is_never_swept_by_sweeps_on_several_app_servers_at_o
     // The first four beat at 10:00:10, so they're healthy until 10:00:25.
     cluster.travel_to("2026-12-19T10:00:10Z");
     for (server, _) in &servers[..4] {
-        heartbeat(&cluster, 0, server).await.assert_ok();
+        cluster.heartbeat(0, server).await.assert_ok();
     }
-    let fakes = fakes(&cluster).await;
+    let fakes = cluster.fakes().await;
 
     // At 10:00:16 the others are a second past their threshold: the first eight beat four times
     // each while the app servers sweep, all at once. Of the last four, none beats.
@@ -238,7 +208,7 @@ async fn sweeps_on_several_app_servers_at_once_take_each_server_out_once() {
         let second = cluster.assign(&server, &["9"]).await;
         matches.extend([first, second]);
     }
-    let fakes = fakes(&cluster).await;
+    let fakes = cluster.fakes().await;
     cluster.travel_to("2026-12-19T10:00:16Z");
     cluster
         .race(8, |_| Box::pin(async { testing::sweep().await }))
@@ -268,7 +238,7 @@ async fn a_result_and_a_sweep_at_once_end_a_match_once() {
     for _ in 0..12 {
         servers.push(busy(&cluster, "eu-ranked").await);
     }
-    let fakes = fakes(&cluster).await;
+    let fakes = cluster.fakes().await;
     cluster.travel_to("2026-12-19T10:00:16Z");
     let reports = cluster
         .race(18, |i| {
@@ -296,7 +266,7 @@ async fn a_result_and_a_sweep_at_once_end_a_match_once() {
         .collect();
     let handed_back = handed_back(&fakes);
     for (match_id, status) in reports.into_iter().flatten() {
-        let state = game_match(&cluster, match_id).await.state;
+        let state = cluster.game_match(match_id).await.state;
         let ended = (
             completed.iter().filter(|id| **id == match_id).count(),
             handed_back.iter().filter(|(id, _)| *id == match_id).count(),
@@ -552,7 +522,7 @@ async fn the_prune_deletes_servers_that_ended_long_ago_and_their_labels_and_keep
     );
     assert_eq!(cluster.server(&live).await.state, ServerState::Ready);
     assert_eq!(
-        game_match(&cluster, match_id).await.state,
+        cluster.game_match(match_id).await.state,
         MatchState::Completed,
         "matches stay"
     );

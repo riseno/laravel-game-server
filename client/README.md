@@ -5,13 +5,10 @@ register with a fleet key, send heartbeats, get the matches the app allocates, c
 join tokens locally, and report results. For tokio and Bevy servers, with a fake for tests. It has
 no Laravel dependency: reqwest, tokio, serde and HMAC.
 
-> Pass 1 is in progress: the wire types and join tokens are built; `GameServer` and the fake come
-> in step 4.
-
 ## At a glance
 
 ```toml
-laravel-game-server-client = "0.1"
+laravel-game-server-client = "0.1"     # HTTPS on aws-lc-rs, or on ring: see HTTPS
 ```
 
 ```rust,no_run
@@ -33,15 +30,97 @@ while let Some(assignment) = server.next_assignment().await? {      // a match t
 # Ok(()) }
 ```
 
-- **Heartbeats** go out every period the app gives, on a tokio task. When the app takes the server
-  out (it missed its heartbeats), `next_assignment` returns `Err(Error::Gone)`: register again.
-- **`verify_join`** checks the token's HMAC signature with this server's secret and its expiry,
-  without calling the app; for a match the server hasn't heard of yet, it asks the app once.
-- **`report(..).then_shutdown()`** reports and shuts down in one request, so no match lands in
-  between.
-- **Tests**: `let (server, app) = GameServer::fake();` gives a ready server and the app it talks
-  to: `app.assign(Assignment::new(["7", "9"]))`, `app.join_token(..)`, `app.report(..)`.
-- **Other languages** speak the same HTTP API; the `protocol` module and `JoinToken` document the
-  bodies and the token format.
+`let (server, app) = GameServer::fake();` gives a game's tests a ready server and the app it
+talks to. Servers in other languages speak the same HTTP API: the `protocol` module and
+`JoinToken` document the bodies and the token format.
+
+## Contents
+
+- [The match server](#the-match-server)
+- [Testing a match server](#testing-a-match-server)
+- [HTTPS](#https)
+
+## The match server
+
+```rust,no_run
+use laravel_game_server_client::prelude::*;
+
+# async fn example(fleet_key: String, token: String) -> Result<(), laravel_game_server_client::Error> {
+let server = GameServer::register(
+    Registration::new("https://app.example.com/game", fleet_key)    // the app's URL and GAME_SERVER_PATH
+        .address("203.0.113.7")                                      // where players connect
+        .port("game", 7777)
+        .label("version", "1.4.2")                                   // allocations can ask for it
+        .capacity(2),                                                // matches at once: 1 unless set
+)
+.await?;                                                             // heartbeats start in the background
+server.ready().await?;
+
+while let Some(assignment) = server.next_assignment().await? {      // each match the app allocates here, once
+    // start assignment.match_id with assignment.players, assignment.teams and assignment.session
+    let join = server.verify_join(&token).await?;                    // each player's join token, checked here
+    server.report(&assignment).place_team("red", 1).place_team("blue", 2).score("7", 30).await?;
+}
+server.shutdown().await?;                                            // on SIGTERM: the app hands back its matches
+# Ok(()) }
+```
+
+- **Heartbeats** go out every period the app gave, on a tokio task. A failed one is logged and the
+  next tick sends another; the app's sweeper decides health. When the app takes the server out,
+  `next_assignment` returns `Err(Error::Gone)`: register again, as a new server.
+- **`verify_join`** checks the token's HMAC signature with this server's secret and its expiry
+  without calling the app. For a match a heartbeat hasn't brought yet, it sends one at once;
+  players who arrive together share it, and such heartbeats are a second apart at least, so a
+  replayed old token can't use up the server's request limit.
+- **`report(..)`** places every player of the match once (players who tie share a place); the app
+  applies it once, so a retry is safe, and the match leaves `assignments()` at once.
+  `.then_shutdown()` reports and shuts down in one request, so no match lands in between;
+  `next_assignment` then returns `Ok(None)`. Check a report before sending it with
+  `ReportRequest::check(&assignment.players)`, the app's own check.
+- **After a shutdown** (`shutdown()` or a `then_shutdown` report), `ready` and `verify_join` are
+  `Err(Error::ShutDown)`, a second `shutdown()` is `Ok`, and a report still goes to the app, so a
+  retry after a lost answer learns what the app kept.
+- `GameServer` is `Clone + Send + Sync`: give each of the game's tasks a clone. A Bevy server runs
+  it on a tokio runtime and passes assignments to its systems over a channel.
+- Requests time out after 10 s. `Debug` hides the server token and the signing secret, and no log
+  line holds them.
+
+## Testing a match server
+
+```rust,no_run
+use laravel_game_server_client::prelude::*;
+
+# async fn example() -> Result<(), laravel_game_server_client::Error> {
+let (server, app) = GameServer::fake();                 // a ready server and the app it talks to
+let assignment = app.assign(Assignment::new(["7", "9"]).team("red", ["7"]).team("blue", ["9"]));
+assert_eq!(server.next_assignment().await?, Some(assignment.clone()));
+server.verify_join(&app.join_token(&assignment.match_id, "7")).await?;
+server.report(&assignment).place_team("red", 1).place_team("blue", 2).await?;
+assert_eq!(app.report(&assignment.match_id).unwrap().placements[0].place, 1);
+app.take_out();                                         // as the sweeper would: next_assignment is Err(Gone)
+# Ok(()) }
+```
+
+The fake runs the same code as a real server above the HTTP layer and answers as the app does:
+it refuses a report the app would refuse, answers a repeat as done, and hands back the matches of
+a server that shut down. `app.expired_join_token(..)` tests a player whose token ran out. It
+needs a tokio runtime, and its server beats every 10 ms, so an assigned match arrives at once.
+
+## HTTPS
+
+```toml
+laravel-game-server-client = "0.1"                                                    # aws-lc-rs
+laravel-game-server-client = { version = "0.1", default-features = false, features = ["ring"] }
+```
+
+The client speaks HTTPS with rustls on its default provider, aws-lc-rs, whose key exchange is
+post-quantum first (X25519MLKEM768). aws-lc-rs compiles C, so its build needs a C compiler. Where
+that's hard, the `ring` feature builds ring instead, which has no post-quantum key exchange (and
+which rustls deprecates for it). With both features on, aws-lc-rs is used.
+
+Either way the provider is given to this crate's HTTP client alone: nothing is installed for the
+process, so a game that uses rustls elsewhere chooses its own. The app's certificate is checked
+against the system's CA certificates: install them (`ca-certificates`) in the server's image, or
+`register` is `Error::Invalid` saying so.
 
 MIT licensed.
