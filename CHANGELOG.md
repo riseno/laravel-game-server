@@ -2,8 +2,11 @@
 
 ## 0.1.1
 
-Not released yet. What laravel-matchmaking's whole-stack test and the packages.atomesh.io guides
-found.
+Released on 2026-12-20. What laravel-matchmaking's whole-stack test and the packages.atomesh.io
+guides found.
+
+Upgrading: no migration. `game_match.seat` for a stranger to the match now returns the new
+`NotInMatch` error, so code that matched `Invalid` for that case should handle it too.
 
 ### laravel-game-server
 
