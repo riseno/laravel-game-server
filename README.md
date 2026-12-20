@@ -60,12 +60,12 @@ reports the result. Every type, route, error, setting and table is in the
 [dependencies]
 laravel-game-server = "0.1"
 # fleets, servers and matches per laravel-organization organization: features = ["organization"]
-laravel-rust = { version = "=0.3.0", .. }    # the crate is on Laravel Rust 0.3
+laravel-rust = { version = "=0.4.0", .. }    # the crate needs Laravel Rust 0.4
 ```
 
-The crate is built on Laravel Rust 0.3.0. `laravel new` scaffolds a newer one, so pin the app's
-`laravel-rust` to `=0.3.0` (keep its features): with two versions in one build, the second's
-database crate has no driver and fails to compile.
+The crate is built on Laravel Rust 0.4.0, which a `laravel new` app is on. Keep the app's
+`laravel-rust` at `=0.4.0` or a later version this crate has moved to: two versions in one build
+fail to compile.
 
 ```rust,no_run
 # use laravel::Application;
@@ -331,11 +331,17 @@ belongs to that organization and acts only in it, whatever it sends. Issuing a k
 a match with no organization current is `Config` (`500`), rather than act in none; without the
 feature everything is organization `0`'s.
 
+A route that allocates before sign-in, as a game client's guest queue on an organization's own
+domain, takes laravel-organization 0.3's `route.middleware(IdentifyOrganization::guests())`: it
+makes the organization current from its domain, subdomain, path or header, asks for no user, and
+so `GameServers::allocate(..)` there is the organization's. The match servers' own routes need
+neither middleware: their key says whose they are.
+
 ## Many app servers at once
 
 Allocation, heartbeats, the sweeper and results are each one conditional statement or one claim
 of a row in a transaction, so they're safe on any number of app servers; none uses a cache lock,
-which deadlocks on MySQL in Laravel Rust 0.3.0. Every end of a match or a server locks the
+which deadlocks on MySQL in Laravel Rust 0.4.0. Every end of a match or a server locks the
 server's row first, so an allocation either commits before a `then_shutdown` report (and its
 match is handed back with the shutdown) or skips the server. The tests race several apps as
 servers on SQLite, PostgreSQL 16 and MySQL 8.4, and run a real match server against a real app

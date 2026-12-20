@@ -222,7 +222,7 @@ async fn a_registration_without_a_key_of_the_fleet_is_refused_and_told_nothing_m
         format!("{id}|{}", &secret[1..]),
         format!("{id}|{secret}x"),
         format!("{id}|"),
-        format!("{}|{secret}", Ulid::new()),
+        format!("{}|{secret}", laravel::str::ulid()),
         secret.to_owned(),
         id.to_owned(),
         "not a key".to_owned(),

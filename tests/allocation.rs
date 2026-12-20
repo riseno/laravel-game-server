@@ -503,6 +503,43 @@ async fn a_retry_with_the_allocation_key_gets_the_same_match_with_fresh_tokens()
     assert_eq!(matches(&cluster).await, 2);
 }
 
+// MySQL's default collation ignores case: the columns of names and keys are binary there.
+#[tokio::test]
+async fn keys_and_labels_that_differ_in_case_are_different() {
+    let cluster = cluster(1).await;
+    cluster.ready("eu-ranked").await;
+    cluster.ready("eu-ranked").await;
+    let keyed = |key: &str| {
+        AllocationRequest::new("eu")
+            .allocation_key(key)
+            .players([7])
+    };
+
+    let lower = allocate(&cluster, keyed("bob")).await.unwrap();
+    let upper = allocate(&cluster, keyed("Bob")).await.unwrap();
+    assert_ne!(lower.match_id, upper.match_id);
+    assert_eq!(matches(&cluster).await, 2);
+    assert_eq!(
+        allocate(&cluster, keyed("bob")).await.unwrap().match_id,
+        lower.match_id,
+        "the same key still finds its match"
+    );
+
+    for label in ["Ranked", "RANKED"] {
+        let unready = refused(
+            &cluster,
+            AllocationRequest::new("eu")
+                .label("mode", label)
+                .players([9]),
+        )
+        .await;
+        assert!(
+            matches!(unready, Error::NoServerReady { .. }),
+            "{label}: {unready}"
+        );
+    }
+}
+
 #[tokio::test]
 async fn a_full_fleet_is_an_expected_answer_that_isnt_reported() {
     async fn play() -> laravel::Result<Json<Allocation>> {

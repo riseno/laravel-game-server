@@ -1,6 +1,17 @@
-use laravel::db::Transaction;
+use laravel::db::schema::ColumnDefinition;
+use laravel::db::{Driver, Transaction};
+
+/// Names, regions, addresses, labels and allocation keys are compared exactly: MySQL's default
+/// `utf8mb4_0900_ai_ci` would merge "Bob" and "bob", and so two fleets, two regions or two
+/// allocation keys. PostgreSQL and SQLite compare exactly already.
+fn exact(column: &mut ColumnDefinition, driver: Driver) {
+    if matches!(driver, Driver::MySql | Driver::MariaDb) {
+        column.collation("utf8mb4_bin");
+    }
+}
 
 pub async fn migrate(tx: &mut Transaction<'_>) -> laravel::Result<()> {
+    let driver = tx.driver();
     // `organization_id` is 0 outside an organization, so the indexes that start with it cover
     // every row. The lengths keep the indexes under MySQL's 3,072 bytes in utf8mb4.
     //
@@ -9,7 +20,7 @@ pub async fn migrate(tx: &mut Transaction<'_>) -> laravel::Result<()> {
         .create("game_fleet_keys", |table| {
             table.ulid("id").primary();
             table.big_integer("organization_id").default(0);
-            table.string("fleet").length(64);
+            exact(table.string("fleet").length(64), driver);
             table.string("key_hash").length(64);
             table.timestamp("last_used_at").nullable();
             table.timestamp("revoked_at").nullable();
@@ -24,11 +35,11 @@ pub async fn migrate(tx: &mut Transaction<'_>) -> laravel::Result<()> {
         .create("game_servers", |table| {
             table.ulid("id").primary();
             table.big_integer("organization_id").default(0);
-            table.string("fleet").length(64);
+            exact(table.string("fleet").length(64), driver);
             // The key it registered with: revoking the key drains its servers.
             table.ulid("fleet_key_id");
-            table.string("region").length(64);
-            table.string("address").length(253);
+            exact(table.string("region").length(64), driver);
+            exact(table.string("address").length(253), driver);
             table.json("ports");
             table.json("labels");
             table.integer("capacity");
@@ -63,8 +74,8 @@ pub async fn migrate(tx: &mut Transaction<'_>) -> laravel::Result<()> {
         .create("game_server_labels", |table| {
             table.id();
             table.ulid("server_id");
-            table.string("key").length(63);
-            table.string("value").length(63);
+            exact(table.string("key").length(63), driver);
+            exact(table.string("value").length(63), driver);
             table
                 .unique(["server_id", "key"])
                 .name("game_server_labels_unique");
@@ -79,10 +90,10 @@ pub async fn migrate(tx: &mut Transaction<'_>) -> laravel::Result<()> {
         .create("game_matches", |table| {
             table.ulid("id").primary();
             table.big_integer("organization_id").default(0);
-            table.string("allocation_key").length(128).nullable();
+            exact(table.string("allocation_key").length(128).nullable(), driver);
             table.ulid("server_id").nullable();
-            table.string("fleet").length(64).nullable();
-            table.string("region").length(64).nullable();
+            exact(table.string("fleet").length(64).nullable(), driver);
+            exact(table.string("region").length(64).nullable(), driver);
             table.json("players");
             table.json("teams");
             table.json("session");

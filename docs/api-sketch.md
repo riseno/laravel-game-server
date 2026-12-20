@@ -1,9 +1,10 @@
 # API sketch
 
-**This is the design every step of pass 1 builds against**: the public API of both crates, the
-HTTP API between them, the concepts they have and the ones they leave out, and why. Written as the
-owner's rule 1 asks, before the code. `✓` marks what the foundation built; steps 2 to 4 build the
-rest, each named on its section. Where the shipped code differs, the README and `docs/api.md` win.
+**This is the pre-code design of 0.1.0, kept as a record of why it is as it is**: the public API of
+both crates, the HTTP API between them, the concepts they have and the ones they leave out. It was
+written before the code, and the code differs in places (the client is on hyper, not reqwest, and
+the security review and the dogfood test changed some calls). The [README](../README.md) and
+[docs/api.md](api.md) describe what shipped, and win wherever they differ.
 
 Two crates, one repo:
 

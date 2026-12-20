@@ -36,7 +36,7 @@ pub struct ServerTokens;
 impl RequestGuard for ServerTokens {
     type User = GameServer;
 
-    async fn user(&self, request: &Request) -> laravel::Result<Option<GameServer>> {
+    async fn user(&self, request: &mut Request) -> laravel::Result<Option<GameServer>> {
         let (id, secret) = request
             .bearer_token()
             .and_then(credentials::split)

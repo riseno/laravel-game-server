@@ -10,9 +10,7 @@ repository = "https://github.com/riseno/laravel-game-server"
 homepage = "https://packages.atomesh.io/packages/laravel-game-server"
 keywords = ["gamedev", "game-server", "multiplayer", "laravel", "dedicated-server"]
 categories = ["game-development", "web-programming", "network-programming"]
-exclude = [".env", "*.sqlite*"]
-# Pass 1: no release until the owner approves one.
-publish = false
+exclude = [".env", "*.sqlite*", ".github"]
 
 [workspace]
 members = ["client"]
@@ -28,11 +26,11 @@ default = []
 organization = ["dep:laravel-organization"]
 
 [dependencies]
-laravel = { package = "laravel-rust", version = "=0.3.0", default-features = false, features = ["database"] }
+laravel = { package = "laravel-rust", version = "=0.4.0", default-features = false, features = ["database"] }
 # The HTTP API's types and the join tokens, shared with the match servers so the two can't drift.
 # Its HTTP isn't used here, so its TLS is on ring, which laravel-rust builds already.
 laravel-game-server-client = { path = "client", version = "=0.1.0", default-features = false, features = ["ring"] }
-laravel-organization = { version = "0.2", optional = true }
+laravel-organization = { version = "0.3", optional = true }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 # Already in laravel-rust's tree, which doesn't export them: fleet keys and server tokens are kept
@@ -43,5 +41,5 @@ thiserror = "2"
 tracing = "0.1"
 
 [dev-dependencies]
-laravel = { package = "laravel-rust", version = "=0.3.0", default-features = false, features = ["database-sqlite"] }
+laravel = { package = "laravel-rust", version = "=0.4.0", default-features = false, features = ["database-sqlite"] }
 tokio = { version = "1", features = ["macros", "rt-multi-thread"] }

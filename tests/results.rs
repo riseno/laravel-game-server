@@ -262,7 +262,7 @@ async fn a_match_that_isnt_the_servers_is_unknown_to_it() {
     let others = cluster.assign(&other, &["7", "9"]).await;
     for match_id in [
         others.to_string(),
-        Ulid::new().to_string(),
+        laravel::str::ulid().to_string(),
         "not-a-match".to_owned(),
     ] {
         report(&cluster, 0, &server, &match_id, seven_wins())

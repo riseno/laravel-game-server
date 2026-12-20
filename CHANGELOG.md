@@ -1,9 +1,14 @@
 # Changelog
 
-## laravel-game-server: Unreleased
+## 0.1.0
 
-0.1.0, the first version: dedicated match servers for Laravel Rust 0.3, on SQLite, PostgreSQL and
-MySQL, safe on any number of app servers. The [README](README.md) shows each part and
+Released on 2026-12-20: the first version of both crates, `laravel-game-server` for Laravel Rust
+0.4.0 and `laravel-game-server-client`, which has no Laravel dependency.
+
+### laravel-game-server
+
+Dedicated match servers for Laravel Rust 0.4, on SQLite, PostgreSQL and MySQL, safe on any number
+of app servers. The [README](README.md) shows each part and
 [docs/api.md](docs/api.md) lists every item.
 
 - Fleets defined in code on `GameServerServiceProvider`: a region, labels, and a heartbeat period
@@ -35,15 +40,23 @@ MySQL, safe on any number of app servers. The [README](README.md) shows each par
   back its matches with `MatchAbandoned` (as do `DELETE` and `then_shutdown`), and
   `game-server:prune` daily (servers that ended and events published), each on one runner, with
   no cache lock.
+- On MySQL the columns of names, regions, addresses, labels and allocation keys are
+  `utf8mb4_bin`, so "Bob" and "bob" are two keys, as on PostgreSQL and SQLite; MySQL's default
+  collation merges them.
+- Needs `laravel-rust` `=0.4.0`. Forced by 0.4: `ServerTokens` implements `RequestGuard::user(&self,
+  &mut Request)`, so a guard of your own that wraps it takes `&mut Request` too; ids are
+  lowercase `laravel::str::Ulid`s. Nothing else of the public API changed. With the `organization`
+  feature it needs laravel-organization 0.3, whose `IdentifyOrganization::guests()` serves a route
+  before sign-in.
 - Feature `organization`: keys, servers, matches and results per laravel-organization
   organization, the organization always the key's, and events fired as the match's; a key or an
   allocation with no organization current is refused.
 - `testing::ready_server` (with its address, ports, labels and capacity) and `testing::sweep`, and
   errors with a status, a client's message and a JSON body.
 
-## laravel-game-server-client: Unreleased
+### laravel-game-server-client
 
-0.1.0, the first version: the match server's side, for tokio and Bevy servers, with no Laravel
+The match server's side, for tokio and Bevy servers, with no Laravel
 dependency. Its [README](client/README.md) shows each part.
 
 - `GameServer::register(Registration)`, checked as the app would (an `http://` API URL only to

@@ -10,8 +10,11 @@ repository = "https://github.com/riseno/laravel-game-server"
 homepage = "https://packages.atomesh.io/packages/laravel-game-server-client"
 keywords = ["gamedev", "game-server", "multiplayer", "laravel", "dedicated-server"]
 categories = ["game-development", "network-programming", "web-programming::http-client"]
-# Pass 1: no release until the owner approves one.
-publish = false
+
+[package.metadata.docs.rs]
+# ring builds without a C toolchain, which aws-lc-rs needs.
+no-default-features = true
+features = ["ring"]
 
 [features]
 default = ["aws-lc-rs"]
