@@ -35,16 +35,18 @@ pub(crate) async fn report(
     let id: Ulid = match_id.parse().map_err(|_| unknown())?;
     // A match's server never changes once its allocation committed, so it's read before the
     // transaction.
-    let game_match = unscoped(GameMatch::find(id))
+    let game_match = unscoped(|| GameMatch::find(id))
         .await?
         .filter(|game_match| game_match.server_id == server.id)
         .ok_or_else(unknown)?;
     check(&game_match, &report)?;
     let now = laravel::now().timestamp();
     // Boxed: the transaction holds its body inline on the stack in debug builds.
-    let ended = unscoped(db::transaction_with_attempts(ATTEMPTS, async |_| {
-        Box::pin(record(server, &game_match, &report, now)).await
-    }))
+    let ended = unscoped(|| {
+        db::transaction_with_attempts(ATTEMPTS, async |_| {
+            Box::pin(record(server, &game_match, &report, now)).await
+        })
+    })
     .await?;
     let reported = Reported {
         match_id: id.to_string(),
@@ -137,12 +139,14 @@ async fn record(
 /// heartbeats would answer now, or `ServerGone` when it isn't live.
 pub(crate) async fn deregister(server: &GameServer) -> laravel::Result<ServerStatus> {
     let now = laravel::now().timestamp();
-    let ended = unscoped(db::transaction_with_attempts(ATTEMPTS, async |_| {
-        Box::pin(end(server.id, ServerState::Shutdown, live(), now)).await
-    }))
+    let ended = unscoped(|| {
+        db::transaction_with_attempts(ATTEMPTS, async |_| {
+            Box::pin(end(server.id, ServerState::Shutdown, live(), now)).await
+        })
+    })
     .await?;
     let Some(abandoned) = ended else {
-        let state = unscoped(GameServer::find(server.id))
+        let state = unscoped(|| GameServer::find(server.id))
             .await?
             .map_or(server.state, |server| server.state);
         return Err(Error::ServerGone { state }.into());
@@ -170,19 +174,21 @@ pub(crate) struct Swept {
 pub(crate) async fn sweep() -> laravel::Result<Swept> {
     let now = laravel::now().timestamp();
     let unhealthy = || live() & GameServer::healthy_until.lt(now);
-    let ids: Vec<Ulid> = unscoped(
+    let ids: Vec<Ulid> = unscoped(|| {
         GameServer::query()
             .filter(unhealthy())
             .order_by(GameServer::healthy_until.asc())
             .limit(SWEEP_AT_MOST)
-            .pluck(GameServer::id),
-    )
+            .pluck(GameServer::id)
+    })
     .await?;
     let mut swept = Swept::default();
     for id in ids {
-        let ended = unscoped(db::transaction_with_attempts(ATTEMPTS, async |_| {
-            Box::pin(end(id, ServerState::Unhealthy, unhealthy(), now)).await
-        }))
+        let ended = unscoped(|| {
+            db::transaction_with_attempts(ATTEMPTS, async |_| {
+                Box::pin(end(id, ServerState::Unhealthy, unhealthy(), now)).await
+            })
+        })
         .await?;
         // A heartbeat, or another sweep, came first.
         let Some(abandoned) = ended else { continue };
@@ -199,9 +205,11 @@ pub(crate) async fn sweep() -> laravel::Result<Swept> {
 /// abandoning their matches.
 pub(crate) async fn revoke(key_id: Ulid, at_once: bool) -> laravel::Result<Revoked> {
     let now = laravel::now().timestamp();
-    let (revoked, abandoned) = unscoped(db::transaction_with_attempts(ATTEMPTS, async |_| {
-        Box::pin(drain(key_id, at_once, now)).await
-    }))
+    let (revoked, abandoned) = unscoped(|| {
+        db::transaction_with_attempts(ATTEMPTS, async |_| {
+            Box::pin(drain(key_id, at_once, now)).await
+        })
+    })
     .await?;
     outbox::publish_now(&abandoned).await?;
     Ok(revoked)

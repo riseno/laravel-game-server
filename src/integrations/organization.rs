@@ -28,18 +28,34 @@ pub(crate) fn current_organization(_: &str) -> Result<i64, Error> {
     Ok(0)
 }
 
-/// Runs `work`, which names its organization itself, past laravel-organization's guard: the match
-/// servers' routes and the sweeper have no organization current, and act on a server's or a
-/// match's own.
+/// Runs `work`, which names its organization itself, on the central database and past
+/// laravel-organization's guard: the match servers' routes and the sweeper have no organization
+/// current, and act on a server's or a match's own. With `DatabasePerOrganization` the crate's
+/// tables are central, while an organization's request and `execute` have its own database as
+/// the default and the guard keeps a scoped model's table to it. `work` builds its queries inside,
+/// as a query resolves its connection when it's built.
 #[cfg(feature = "organization")]
-pub(crate) async fn unscoped<F: IntoFuture>(work: F) -> F::Output {
-    laravel_organization::without_organization_scope(work).await
+pub(crate) async fn unscoped<F: IntoFuture>(work: impl FnOnce() -> F) -> F::Output {
+    laravel_organization::central(|| laravel_organization::without_organization_scope(work())).await
 }
 
-/// Runs `work`: without the `organization` feature there's no guard.
+/// Runs `work`: without the `organization` feature there's no guard, and one database.
 #[cfg(not(feature = "organization"))]
-pub(crate) async fn unscoped<F: IntoFuture>(work: F) -> F::Output {
-    work.await
+pub(crate) async fn unscoped<F: IntoFuture>(work: impl FnOnce() -> F) -> F::Output {
+    work().await
+}
+
+/// Runs `work` on the central database, with the guard on: the outbox, whose events dispatch as
+/// their match's organization, which `execute` makes current with its own database.
+#[cfg(feature = "organization")]
+pub(crate) async fn central<F: IntoFuture>(work: impl FnOnce() -> F) -> F::Output {
+    laravel_organization::central(work).await
+}
+
+/// Runs `work`: without the `organization` feature there's one database.
+#[cfg(not(feature = "organization"))]
+pub(crate) async fn central<F: IntoFuture>(work: impl FnOnce() -> F) -> F::Output {
+    work().await
 }
 
 // With the feature, `#[belongs_to_organization]` makes the tables known to laravel-organization's

@@ -42,7 +42,7 @@ impl RequestGuard for ServerTokens {
             .and_then(credentials::split)
             .ok_or(Error::UnknownServerToken)?;
         // The request has no organization current: the server says whose it is.
-        let server = unscoped(GameServer::query().filter(GameServer::id.eq(id)).first()).await?;
+        let server = unscoped(|| GameServer::query().filter(GameServer::id.eq(id)).first()).await?;
         match server {
             Some(server) if credentials::matches(secret, &server.token_hash) => Ok(Some(server)),
             _ => Err(Error::UnknownServerToken.into()),

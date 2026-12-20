@@ -1,7 +1,8 @@
 # Reference
 
 Everything public in `laravel-game-server`, the HTTP API its match servers speak, and the match
-server's crate, `laravel-game-server-client` (its guide is `client/README.md`).
+server's crate, [`laravel-game-server-client`](https://crates.io/crates/laravel-game-server-client)
+(its README is its guide).
 
 ## Setup
 
@@ -40,7 +41,7 @@ Fleet .region(region) .label(key, value) .heartbeat_every(span) .unhealthy_after
 | `ServerState` | `Registering`, `Ready`, `Allocated`, `Draining` (its key revoked: no new match, shut down when its last ends), `Shutdown`, `Unhealthy`; `is_live()`, `LIVE` |
 | `ServerTokens` | `RequestGuard<User = GameServer>`: `Authenticate::via::<ServerTokens>()` |
 | `GameMatch`, `MatchState` | Model of `game_matches`; `Allocated`, `Completed`, `Abandoned`. Its `allocated_at` is when its allocation began, not when the slot was claimed |
-| `game_match.seat(player).await -> Seat` | A player's seat with a join token signed now, for a player who reconnects; `MatchEnded` once the match isn't `allocated`, `Invalid` for a player not in it |
+| `game_match.seat(player).await -> Seat` | A player's seat with a join token signed now, for a player who reconnects; `MatchEnded` once the match isn't `allocated`, `NotInMatch` (`403`) for a player not in it |
 | `MatchResult` | Model of `match_results`: `placements`, `scores`, `stats` |
 | `Team`, `Placement` | The client crate's, re-exported |
 | `GameServers::allocate(region)` `.fleet` `.label` `.allocation_key` `.players` `.team` `.session` `.await -> Allocation` | An `AllocationRequest`, awaited: a match in the current organization (`Config` with the `organization` feature and none current) on a ready or allocated, healthy server of the request with a free slot, fullest first, then oldest; `NoServerReady` when there's none, with nothing written; a retry with the allocation key and the same players gets the same match while it's allocated, and anything else `AllocationKeyUsed` |
@@ -50,6 +51,7 @@ Fleet .region(region) .label(key, value) .heartbeat_every(span) .unhealthy_after
 | `Seat { match_id, player, address, ports, token, expires_at }` | Where one player connects, and their own join token; `Serialize`, and `Debug` hides the token |
 | `testing::ready_server(fleet)` `.address` `.port(name, port)` `.label(key, value)` `.capacity(n)` `.await -> TestServer { id, token, signing_secret }` | A registered, ready server, at `127.0.0.1:7777` with capacity 1 and its fleet's labels unless the chain says otherwise, in the current organization; `Debug` hides the token and the secret; it panics with what failed |
 | `testing::sweep().await` | The sweeper, now; it panics with what failed |
+| `testing::JoinToken` | The client crate's `JoinToken`, re-exported, so an app's tests check a seat's token without depending on the client crate |
 | `MatchCompleted { game_match, result }` | Published at least once when a match's result is in, as the match's organization |
 | `MatchAbandoned { game_match, reason }`, `AbandonReason` | Published at least once for each match whose server ended before its result: `ServerUnhealthy` (swept) or `ServerShutdown` (`DELETE`, another match's `then_shutdown`, or its key revoked `now`) |
 
@@ -116,6 +118,7 @@ HMAC-SHA256 over `v1.<payload>`, keyed with the server's `signing_secret` as UTF
 | `AllocationKeyUsed { allocation_key, match_id, state }` | 409 | `allocation_key_used` |
 | `UnknownMatch { match_id }` | 404 | `unknown_match` |
 | `MatchEnded { match_id, state }` | 409 | `match_ended` |
+| `NotInMatch { match_id, player }` | 403 | `not_in_match`: `seat` of a player who isn't in the match |
 | `Invalid { reason, message }` | 422 | `invalid_game_server_input` |
 | `Config { setting, message }` | 500 | `game_server_misconfigured` |
 
@@ -128,7 +131,10 @@ both, so a handler returns it with `?`.
 
 Ids are ULIDs, `laravel::str::Ulid` in the models (`id.parse::<laravel::str::Ulid>()?`). With the
 `organization` feature, the four models' tables (marked *scoped*) are behind laravel-organization's
-guard: read them inside an organization, or with `without_organization_scope()`.
+guard: read them inside an organization, or with `without_organization_scope()`. With
+`DatabasePerOrganization`, every table stays in the central database, where the crate's calls go
+by themselves: an app's own query of them inside an organization is
+`central(|| without_organization_scope(GameMatch::scoped()..))`.
 
 | Table | Columns | Indexes |
 | --- | --- | --- |

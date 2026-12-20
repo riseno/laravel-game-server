@@ -119,11 +119,10 @@ async fn allocate(request: AllocationRequest) -> laravel::Result<Allocation> {
         now,
     };
     // Boxed: the transaction holds its body inline on the stack in debug builds.
-    let (match_id, players, server) =
-        unscoped(db::transaction_with_attempts(ATTEMPTS, async |_| {
-            Box::pin(placing.place()).await
-        }))
-        .await?;
+    let (match_id, players, server) = unscoped(|| {
+        db::transaction_with_attempts(ATTEMPTS, async |_| Box::pin(placing.place()).await)
+    })
+    .await?;
     let expires_at = expiry(now)?;
     Ok(Allocation {
         match_id,
@@ -722,8 +721,9 @@ impl GameMatch {
     ///
     /// # Errors
     ///
-    /// [`Error::MatchEnded`] once the match completed or was abandoned, and [`Error::Invalid`]
-    /// for a player who isn't in it.
+    /// [`Error::MatchEnded`] once the match completed or was abandoned, and [`Error::NotInMatch`]
+    /// (`403`) for a player who isn't in it, so a seat route answers a stranger to the match
+    /// with `403`.
     pub async fn seat(&self, player: impl ToString) -> laravel::Result<Seat> {
         let player = player.to_string();
         if self.state != MatchState::Allocated {
@@ -734,17 +734,14 @@ impl GameMatch {
             .into());
         }
         if !self.players.contains(&player) {
-            return Err(Error::invalid(
-                "That player isn't in that match.",
-                format!(
-                    "game_match.seat({player:?}): match {} has the players {:?}: give one of them",
-                    self.id, self.players.0
-                ),
-            )
+            return Err(Error::NotInMatch {
+                match_id: self.id.to_string(),
+                player,
+            }
             .into());
         }
         // The match's server, whatever organization is current: the match's own.
-        let server = unscoped(GameServer::find(self.server_id))
+        let server = unscoped(|| GameServer::find(self.server_id))
             .await?
             .ok_or_else(|| laravel::Error::msg("the match's server is gone"))?;
         let expires_at = expiry(laravel::now().timestamp())?;

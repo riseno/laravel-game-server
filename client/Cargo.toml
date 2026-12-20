@@ -1,6 +1,6 @@
 [package]
 name = "laravel-game-server-client"
-version = "0.1.0"
+version = "0.1.1"
 edition = "2024"
 rust-version = "1.99"
 description = "The match server's side of laravel-game-server: register with a fleet key, send heartbeats, get matches, verify players' join tokens locally, and report results, from a tokio or Bevy server, with a fake for tests. No Laravel dependency."

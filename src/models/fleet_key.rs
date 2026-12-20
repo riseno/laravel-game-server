@@ -80,10 +80,13 @@ impl FleetKey {
         let organization_id = current_organization("FleetKey::issue(..)")?;
         Fleets::current().await?.get(fleet)?;
         let secret = credentials::secret();
-        let key = create!(FleetKey {
-            organization_id,
-            fleet,
-            key_hash: credentials::hash(&secret),
+        // Its organization named, on the central database whatever the organization's is.
+        let key = unscoped(|| {
+            create!(FleetKey {
+                organization_id,
+                fleet,
+                key_hash: credentials::hash(&secret),
+            })
         })
         .await?;
         let plain_text = credentials::plain_text(key.id, &secret);
@@ -119,7 +122,7 @@ impl FleetKey {
             .and_then(credentials::split)
             .ok_or(Error::UnknownFleetKey)?;
         // The request has no organization current: the key says whose it is.
-        let key = unscoped(Self::query().filter(Self::id.eq(id)).first()).await?;
+        let key = unscoped(|| Self::query().filter(Self::id.eq(id)).first()).await?;
         key.filter(|key| key.revoked_at.is_none() && credentials::matches(secret, &key.key_hash))
             .ok_or_else(|| Error::UnknownFleetKey.into())
     }
@@ -162,7 +165,7 @@ impl<'a> IntoFuture for PendingRevoke<'a> {
     fn into_future(self) -> Self::IntoFuture {
         Box::pin(async move {
             let revoked = ending::revoke(self.key.id, self.at_once).await?;
-            if let Some(key) = unscoped(FleetKey::find(self.key.id)).await? {
+            if let Some(key) = unscoped(|| FleetKey::find(self.key.id)).await? {
                 *self.key = key;
             }
             Ok(revoked)

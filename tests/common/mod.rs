@@ -288,11 +288,15 @@ pub async fn in_organization<T>(work: impl AsyncFnOnce() -> T) -> T {
     work().await
 }
 
-/// Runs `work` past laravel-organization's guard, when an app has it on: the tests read and write
-/// across organizations, as the crate's routes and the sweeper do.
+/// Runs `work` past laravel-organization's guard, when an app has it on, and on the central
+/// database, where the crate's tables are with a database for each organization too: the tests
+/// read and write across organizations, as the crate's routes and the sweeper do.
 pub async fn unscoped<F: IntoFuture>(work: F) -> F::Output {
     #[cfg(feature = "organization")]
-    return laravel_organization::without_organization_scope(work).await;
+    return laravel_organization::central(|| {
+        laravel_organization::without_organization_scope(work)
+    })
+    .await;
     #[cfg(not(feature = "organization"))]
     work.await
 }
@@ -319,23 +323,36 @@ pub fn dispatched<E: Clone + Send + Sync + 'static>(fakes: &[EventFake]) -> Vec<
 impl Drop for Cluster {
     fn drop(&mut self) {
         match &self.database {
+            // With its organizations' files beside it, as `DatabasePerOrganization` makes them.
             Database::File(file) => {
+                let stem = file.trim_end_matches(".sqlite");
+                let organizations = format!("{stem}_organization");
                 for suffix in ["", "-wal", "-shm"] {
                     let _ = std::fs::remove_file(format!("{file}{suffix}"));
+                }
+                let beside = std::path::Path::new(file)
+                    .parent()
+                    .and_then(|dir| dir.read_dir().ok());
+                for entry in beside.into_iter().flatten().flatten() {
+                    if entry.path().to_string_lossy().starts_with(&organizations) {
+                        let _ = std::fs::remove_file(entry.path());
+                    }
                 }
             }
             // A runtime of its own, as `Drop` can't await, connected to the server's own
             // database, as a database can't be dropped from inside it.
             Database::Server(server, name) => {
                 let (server, name) = (server.clone(), name.clone());
+                // With its organizations', as `DatabasePerOrganization` names them.
                 let dropped = std::thread::spawn(move || {
-                    let (maintenance, sql) = if server.starts_with("postgres") {
-                        (
-                            "postgres",
-                            format!("DROP DATABASE IF EXISTS \"{name}\" WITH (FORCE)"),
-                        )
+                    let postgres = server.starts_with("postgres");
+                    let (maintenance, databases) = if postgres {
+                        ("postgres", "SELECT datname AS name FROM pg_database")
                     } else {
-                        ("mysql", format!("DROP DATABASE IF EXISTS `{name}`"))
+                        (
+                            "mysql",
+                            "SELECT schema_name AS name FROM information_schema.schemata",
+                        )
                     };
                     let app = Application::configure()
                         .for_testing(env!("CARGO_MANIFEST_DIR"))
@@ -346,10 +363,21 @@ impl Drop for Cluster {
                         .build()
                         .expect("a runtime to drop the database");
                     runtime.block_on(app.scope(async || {
-                        db::default_connection()?
-                            .query(db::AssertSqlSafe(sql))
-                            .statement()
-                            .await
+                        let connection = db::default_connection()?;
+                        let organizations = format!("{name}_organization");
+                        let names: Vec<Named> = connection.query(databases).select_as().await?;
+                        for Named { name: database } in names {
+                            if database != name && !database.starts_with(&organizations) {
+                                continue;
+                            }
+                            let sql = if postgres {
+                                format!("DROP DATABASE IF EXISTS \"{database}\" WITH (FORCE)")
+                            } else {
+                                format!("DROP DATABASE IF EXISTS `{database}`")
+                            };
+                            connection.query(db::AssertSqlSafe(sql)).statement().await?;
+                        }
+                        Ok::<_, laravel::Error>(())
                     }))
                 });
                 if let Ok(Err(error)) = dropped.join() {
@@ -358,6 +386,12 @@ impl Drop for Cluster {
             }
         }
     }
+}
+
+/// A database's name, as the server lists them.
+#[derive(db::FromRow)]
+struct Named {
+    name: String,
 }
 
 static DATABASES: AtomicU64 = AtomicU64::new(0);
@@ -398,7 +432,28 @@ const APP_KEY: &str = "base64:AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8=";
 /// limits are shared as production's are), without the crate's provider. With the `organization`
 /// feature, laravel-organization's provider, as an app with the feature has it.
 pub fn application(url: &str) -> ApplicationBuilder {
-    let application = Application::configure()
+    #[cfg(feature = "organization")]
+    return organized(url, laravel_organization::SharedDatabase);
+    #[cfg(not(feature = "organization"))]
+    settings(url)
+}
+
+/// [`application`] with laravel-organization's `isolation`, as `DatabasePerOrganization`.
+#[cfg(feature = "organization")]
+pub fn organized(url: &str, isolation: impl laravel_organization::Isolation) -> ApplicationBuilder {
+    settings(url)
+        .with_env("ORGANIZATION_PROJECTS", "false")
+        .with_providers(|providers| {
+            providers.add(
+                laravel_organization::OrganizationServiceProvider::<User>::new()
+                    .isolation(isolation),
+            );
+        })
+}
+
+/// An instance's settings and the tests' own migrations.
+fn settings(url: &str) -> ApplicationBuilder {
+    Application::configure()
         .for_testing(env!("CARGO_MANIFEST_DIR"))
         .with_envs([
             ("APP_KEY", APP_KEY),
@@ -406,14 +461,7 @@ pub fn application(url: &str) -> ApplicationBuilder {
             ("DB_MAX_CONNECTIONS", "4"),
             ("CACHE_STORE", "database"),
         ])
-        .with_migrations(migrations());
-    #[cfg(feature = "organization")]
-    let application = application
-        .with_env("ORGANIZATION_PROJECTS", "false")
-        .with_providers(|providers| {
-            providers.add(laravel_organization::OrganizationServiceProvider::<User>::new());
-        });
-    application
+        .with_migrations(migrations())
 }
 
 /// The users that laravel-organization's organizations belong to.

@@ -6,14 +6,15 @@
 
 mod common;
 
-use common::{User, cluster, organization, registration};
+use common::{User, application, cluster, cluster_with, fleets, organization, registration};
 use laravel::hash::PasswordHash;
+use laravel::http::Json;
 use laravel::model::create;
 use laravel::testing::prelude::*;
 use laravel_game_server::prelude::*;
 use laravel_game_server_client::protocol::{Data, Registered};
-use laravel_organization::Organization;
 use laravel_organization::prelude::*;
+use laravel_organization::{IdentifyOrganization, Organization};
 use serde_json::json;
 
 #[tokio::test]
@@ -188,4 +189,64 @@ async fn a_key_is_the_organization_the_command_names_and_none_is_issued_outside_
                 "No organization has the slug or id \"{unknown}\""
             ));
     }
+}
+
+#[tokio::test]
+async fn a_guest_route_allocates_in_the_organization_it_identifies() {
+    async fn queue() -> laravel::Result<Json<Seat>> {
+        let allocation = GameServers::allocate("eu").players(["7"]).await?;
+        Ok(Json(allocation.seat("7").expect("player 7's seat")))
+    }
+    let cluster = cluster_with(1, |url, _| {
+        application(url)
+            .with_providers(|providers| {
+                providers.add(fleets());
+            })
+            .with_routing(|routing, _| {
+                routing.routes(|route| {
+                    route
+                        .middleware(IdentifyOrganization::guests())
+                        .group(|route| {
+                            route.post("/queue", queue);
+                        });
+                });
+            })
+    })
+    .await;
+    let server = cluster.ready("eu-ranked").await;
+
+    // No user signed in: the header names the organization, whose server takes the match.
+    let seat = cluster
+        .app()
+        .post("/queue")
+        .header("x-organization", "tests")
+        .json(json!({}))
+        .await
+        .assert_ok()
+        .json();
+    assert_eq!(seat["address"], "203.0.113.7");
+    let game_match = cluster
+        .game_match(seat["match_id"].as_str().unwrap().parse().unwrap())
+        .await;
+    assert_eq!(
+        (game_match.organization_id, game_match.server_id.to_string()),
+        (common::ORGANIZATION, server.id)
+    );
+
+    // A request that names no organization allocates in none.
+    cluster
+        .app()
+        .post("/queue")
+        .header("accept", "application/json")
+        .json(json!({}))
+        .await
+        .assert_not_found();
+    let matches = cluster
+        .on(0, async || {
+            common::unscoped(GameMatch::without_organization_scope().count())
+                .await
+                .unwrap()
+        })
+        .await;
+    assert_eq!(matches, 1);
 }

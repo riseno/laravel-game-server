@@ -171,7 +171,7 @@ async fn register_ready(pending: PendingTestServer) -> laravel::Result<TestServe
     let key = FleetKey::issue(&pending.fleet).await?.key;
     let registered = lifecycle::register(&key, pending.registration).await?;
     let id: Ulid = registered.id.parse()?;
-    let server = unscoped(GameServer::find(id))
+    let server = unscoped(|| GameServer::find(id))
         .await?
         .ok_or_else(|| laravel::Error::msg("the server's row is gone"))?;
     lifecycle::ready(&server).await?;

@@ -1588,7 +1588,7 @@ dependencies = [
 
 [[package]]
 name = "laravel-game-server"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "laravel-game-server-client",
  "laravel-organization",
@@ -1604,7 +1604,7 @@ dependencies = [
 
 [[package]]
 name = "laravel-game-server-client"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "base64",
  "hmac",

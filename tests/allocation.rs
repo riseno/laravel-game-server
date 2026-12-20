@@ -239,8 +239,26 @@ async fn each_player_gets_their_own_seat_and_a_live_match_signs_a_fresh_one() {
     let stranger = cluster
         .on(0, async || game_match.seat(11).await.unwrap_err())
         .await;
-    assert_eq!(error(&stranger).code(), "invalid_game_server_input");
-    assert!(stranger.to_string().contains("game_match.seat(\"11\")"));
+    // A seat route that passes the signed-in user answers a stranger to the match with a 403.
+    assert!(stranger.is_not_in_match(), "{stranger}");
+    assert_eq!(stranger.status(), 403);
+    assert_eq!(
+        error(&stranger),
+        Error::NotInMatch {
+            match_id: allocation.match_id.to_string(),
+            player: "11".into()
+        }
+    );
+    assert_eq!(
+        error(&stranger).message(),
+        "You're not a player in that match."
+    );
+    assert!(
+        stranger
+            .to_string()
+            .contains("give one of game_match.players"),
+        "{stranger}"
+    );
     end(&cluster, allocation.match_id, MatchState::Completed).await;
     let ended = cluster.game_match(allocation.match_id).await;
     let refused = cluster
@@ -919,7 +937,8 @@ async fn ready_server_gives_a_test_a_ready_server_that_allocation_finds() {
         .await
         .unwrap();
     assert_eq!(allocation.server_id, test_server.id);
-    let join = JoinToken::verify(
+    // An app's test checks a seat with the crate's re-export, without the client crate.
+    let join = testing::JoinToken::verify(
         &test_server.signing_secret,
         &allocation.join_tokens["7"],
         SystemTime::now(),

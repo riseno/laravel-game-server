@@ -12,12 +12,13 @@ use crate::{MatchState, ServerState};
 ///
 /// The crate's async calls return a `laravel::Error` that carries it. Returned from a handler with
 /// `?`, it answers its status: `404` for an unknown fleet or match, `401` for a wrong fleet key or
-/// server token, `410` for a server the app took out, `409` for a spent allocation key or an ended
-/// match, `422` for a wrong argument, `503` when no server is ready, and `500` for a setting that's
-/// wrong. The match servers' routes always answer JSON; any other request that expects JSON gets
-/// it too: `{"message": .., "error": .., ..}`, the plain message, the code and the error's fields.
-/// No message or field holds a key, a token or a secret. [`GameServerError`] checks which it is,
-/// and [`Error::from_laravel`] gets it back to match on its fields:
+/// server token, `403` for a seat of a player who isn't in the match, `410` for a server the app
+/// took out, `409` for a spent allocation key or an ended match, `422` for a wrong argument, `503`
+/// when no server is ready, and `500` for a setting that's wrong. The match servers' routes always
+/// answer JSON; any other request that expects JSON gets it too: `{"message": .., "error": ..,
+/// ..}`, the plain message, the code and the error's fields. No message or field holds a key, a
+/// token or a secret. [`GameServerError`] checks which it is, and [`Error::from_laravel`] gets it
+/// back to match on its fields:
 ///
 /// ```no_run
 /// use laravel_game_server::prelude::*;
@@ -98,6 +99,13 @@ pub enum Error {
     )]
     #[status(409)]
     MatchEnded { match_id: String, state: MatchState },
+
+    /// A seat was asked for a player who isn't one of the match's.
+    #[error(
+        "Player {player:?} isn't in match {match_id}, so they have no seat in it: give one of game_match.players"
+    )]
+    #[status(403)]
+    NotInMatch { match_id: String, player: String },
 
     /// An argument isn't one the call can take. `reason` says what to fix in plain words, such as
     /// "That's too many players.", and is the `message` a JSON client gets; `message` says it for
@@ -193,6 +201,7 @@ impl Error {
             Self::AllocationKeyUsed { .. } => "That allocation key was used already.",
             Self::UnknownMatch { .. } => "That match isn't on this server.",
             Self::MatchEnded { .. } => "That match has ended.",
+            Self::NotInMatch { .. } => "You're not a player in that match.",
             Self::Invalid { reason, .. } => return reason.clone(),
             Self::Config { .. } => "Game servers aren't set up yet.",
         }
@@ -300,6 +309,7 @@ checks! {
     is_allocation_key_used => AllocationKeyUsed,
     is_unknown_match => UnknownMatch,
     is_match_ended => MatchEnded,
+    is_not_in_match => NotInMatch,
     is_invalid_game_server_input => Invalid,
     is_game_server_misconfigured => Config,
 }

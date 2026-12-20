@@ -1,5 +1,32 @@
 # Changelog
 
+## 0.1.1
+
+Not released yet. What laravel-matchmaking's whole-stack test and the packages.atomesh.io guides
+found.
+
+### laravel-game-server
+
+- **laravel-organization's `DatabasePerOrganization`**: the crate's tables stay in the central
+  database by themselves. `FleetKey::issue`, `GameServers::allocate`, `game_match.seat`,
+  `revoke`, `game-server:fleet-key`, the match servers' routes, the outbox and `testing` run there
+  from inside an organization, past the guard that keeps a scoped model's table to the
+  organization's database, with no `central(..)` in the app. Until now `FleetKey::issue` in an
+  organization wrote to the organization's database, which has no `game_fleet_keys`, and a
+  registration was `500 No organization is current`. Listeners still run as the match's
+  organization, on its database: the README says to read users there with `central(..)`.
+- `game_match.seat(player)` for a player who isn't in the match is `NotInMatch` (`403`,
+  `not_in_match`, `is_not_in_match()`), not `Invalid` (`422 invalid_game_server_input`), so a
+  seat route that passes the signed-in user answers a stranger to the match with a `403`.
+- `testing::JoinToken`, the client crate's, so an app's tests check a seat's token without the
+  client crate as a dependency.
+- The README and the reference link the client crate on crates.io, where `client/README.md`
+  doesn't exist, and a test covers a route behind `IdentifyOrganization::guests()` that allocates.
+
+### laravel-game-server-client
+
+- No change of its own: its version moves with laravel-game-server's, which pins it exactly.
+
 ## 0.1.0
 
 Released on 2026-12-20: the first version of both crates, `laravel-game-server` for Laravel Rust

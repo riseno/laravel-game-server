@@ -102,7 +102,8 @@ pub(crate) async fn register(
     let (token, signing_secret) = (credentials::secret(), credentials::secret());
     let now = laravel::now().timestamp();
     let healthy_until = healthy_until(&fleet, now)?;
-    let server = db::transaction_with_attempts(ATTEMPTS, async |_| {
+    // The request has no organization current: the key says whose it is.
+    let server = unscoped(|| db::transaction_with_attempts(ATTEMPTS, async |_| {
         let server = create!(GameServer {
             organization_id: key.organization_id,
             fleet: fleet.name.as_str(),
@@ -128,14 +129,12 @@ pub(crate) async fn register(
         if !rows.is_empty() {
             db::table("game_server_labels").insert(rows).await?;
         }
-        unscoped(
-            FleetKey::query()
-                .filter(FleetKey::id.eq(key.id))
-                .update_values(values! { last_used_at: now }),
-        )
-        .await?;
+        FleetKey::query()
+            .filter(FleetKey::id.eq(key.id))
+            .update_values(values! { last_used_at: now })
+            .await?;
         Ok(server)
-    })
+    }))
     .await?;
     Ok(Registered {
         id: server.id.to_string(),
@@ -155,11 +154,11 @@ pub(crate) async fn register(
 /// A server that's ready or allocated already stays as it is.
 pub(crate) async fn ready(server: &GameServer) -> laravel::Result<ServerStatus> {
     let now = laravel::now().timestamp();
-    unscoped(
+    unscoped(|| {
         GameServer::query()
             .filter(GameServer::id.eq(server.id) & GameServer::state.eq(ServerState::Registering))
-            .update_values(values! { state: ServerState::Ready, ready_at: now }),
-    )
+            .update_values(values! { state: ServerState::Ready, ready_at: now })
+    })
     .await?;
     status(&beat(server).await?).await
 }
@@ -170,17 +169,18 @@ pub(crate) async fn ready(server: &GameServer) -> laravel::Result<ServerStatus> 
 pub(crate) async fn beat(server: &GameServer) -> laravel::Result<GameServer> {
     let fleet = Fleets::current().await?.get(&server.fleet)?;
     let now = laravel::now().timestamp();
-    let beaten = unscoped(
+    let healthy_until = healthy_until(&fleet, now)?;
+    let beaten = unscoped(|| {
         GameServer::query()
             .filter(GameServer::id.eq(server.id) & GameServer::state.is_in(ServerState::LIVE))
             .update_values(values! {
                 heartbeats: col("heartbeats") + 1,
                 last_heartbeat_at: now,
-                healthy_until: healthy_until(&fleet, now)?,
-            }),
-    )
+                healthy_until: healthy_until,
+            })
+    })
     .await?;
-    let found = unscoped(GameServer::find(server.id))
+    let found = unscoped(|| GameServer::find(server.id))
         .await?
         .ok_or_else(|| laravel::Error::msg("the server's row is gone"))?;
     if beaten == 0 {
@@ -199,13 +199,13 @@ pub(crate) async fn status(server: &GameServer) -> laravel::Result<ServerStatus>
 
 /// Every match `server` has now, oldest first.
 pub(crate) async fn assignments(server: &GameServer) -> laravel::Result<Vec<Assignment>> {
-    let matches = unscoped(
+    let matches = unscoped(|| {
         GameMatch::query()
             .filter(GameMatch::server_id.eq(server.id) & GameMatch::state.eq(MatchState::Allocated))
             .order_by(GameMatch::allocated_at.asc())
             .order_by(GameMatch::id.asc())
-            .get(),
-    )
+            .get()
+    })
     .await?;
     Ok(matches.iter().map(GameMatch::assignment).collect())
 }

@@ -5,7 +5,7 @@ defined in code, match servers that register with a fleet key and send heartbeat
 that never gives one slot to two matches on any number of app servers, signed join tokens the
 match server checks without calling the app, a sweeper for servers that stop beating, and match
 results with a `MatchCompleted` event that comes at least once. Its match-server side is
-[laravel-game-server-client](client/README.md).
+[laravel-game-server-client](https://crates.io/crates/laravel-game-server-client).
 
 ## At a glance
 
@@ -205,7 +205,9 @@ Ok(Json(game_match.seat(user_id).await?))                // a join token signed 
   match server's: keep both on NTP. It's the player's bearer credential: `Allocation`'s
   `Serialize` leaves the tokens out and its `Debug` hides them, as `Seat`'s does.
 - **A player who reconnects** gets `game_match.seat(player).await?`: a token signed now, while the
-  match is `allocated` (`MatchEnded` once it isn't). The match's id is `allocation.match_id`; ids
+  match is `allocated` (`MatchEnded` once it isn't). A player who isn't in the match is
+  `NotInMatch` (`403`), so a seat route that passes the signed-in user answers a stranger with a
+  `403`. The match's id is `allocation.match_id`; ids
   are `laravel::str::Ulid` (`id.parse::<laravel::str::Ulid>()?` from a request's string).
 - `game_matches.allocated_at` is when its allocation began (the app server's clock at the start of
   its transaction), not when the slot was claimed, so two matches on one slot can overlap by a few
@@ -291,13 +293,14 @@ answer their status, and only `Config` (a `500`) is reported; `NoServerReady`'s 
 # use laravel::testing::prelude::*;
 # use laravel::time::ToSpan;
 # use laravel_game_server::prelude::*;
-# use laravel_game_server::testing;
-use laravel_game_server_client::JoinToken;                   // by path: see below
+use laravel_game_server::testing::{self, JoinToken};       // the client crate's, re-exported
 # async fn example(app: Application) -> laravel::Result<()> {
 let server = testing::ready_server("eu-ranked").await;       // registered and ready: 127.0.0.1:7777
 let packed = testing::ready_server("eu-ranked").capacity(2).label("version", "1.4.2").await;
 let allocation = GameServers::allocate("eu").players(["7", "9"]).await?;
 assert_eq!(allocation.server_id, server.id);
+let seat = allocation.seat("7").unwrap();
+JoinToken::verify(&server.signing_secret, &seat.token, std::time::SystemTime::now())?;
 
 // The match server's report, as that server:
 app.post(format!("/game/matches/{}/result", allocation.match_id))
@@ -316,8 +319,9 @@ testing::sweep().await;                                       // the sweeper, no
 `127.0.0.1` with a `game` port of 7777 and a capacity of 1, its fleet's labels, unless
 `.address(..)`, `.port(..)`, `.label(..)` or `.capacity(..)` says otherwise. `server.token` calls
 the match servers' routes as that server, and `server.signing_secret` checks a join token with
-the client crate's `JoinToken::verify`. Both crates' preludes name `GameServer`, `ServerState` and
-`Error`, so a test file globs one of them and imports the other's names by path. With the
+`testing::JoinToken::verify`, the client crate's, so an app's tests need no other dependency. A
+test that uses the client crate's prelude too imports one crate's `GameServer`, `ServerState` and
+`Error` by path, as both preludes name them. With the
 `organization` feature, `game_fleet_keys`, `game_servers`, `game_matches` and `match_results` are
 behind laravel-organization's guard: a test counts them inside an organization or with
 `GameMatch::without_organization_scope()`, as `app.assert_database_count("game_matches", ..)`
@@ -336,6 +340,27 @@ domain, takes laravel-organization 0.3's `route.middleware(IdentifyOrganization:
 makes the organization current from its domain, subdomain, path or header, asks for no user, and
 so `GameServers::allocate(..)` there is the organization's. The match servers' own routes need
 neither middleware: their key says whose they are.
+
+With laravel-organization's `DatabasePerOrganization`, the crate's tables stay in the central
+database by themselves, and no organization's database needs them: `FleetKey::issue`,
+`GameServers::allocate`, `seat`, `revoke`, the commands, the match servers' routes and `testing`
+go there from inside an organization. Your own queries of its models inside an organization go
+there with `central(..)`, and past the guard that keeps a scoped model's table to the
+organization's database with `without_organization_scope(..)`; `scoped()` still keeps them to the
+organization:
+
+```rust,no_run
+# use laravel_game_server::prelude::*;
+# #[cfg(feature = "organization")]
+# async fn example(match_id: laravel::str::Ulid) -> laravel::Result<()> {
+use laravel_organization::prelude::*;                         // central, without_organization_scope
+let game_match =
+    central(|| without_organization_scope(GameMatch::scoped().find_or_fail(match_id))).await?;
+# Ok(()) }
+```
+
+Your `MatchCompleted` and `MatchAbandoned` listeners run as the match's organization, on its
+database: read the users, and the rest of the central tables, with `central(|| User::find(id))`.
 
 ## Many app servers at once
 

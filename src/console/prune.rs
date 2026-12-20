@@ -29,26 +29,28 @@ impl PruneCommand {
         let before = laravel::now().timestamp() - SignedDuration::from_hours(24 * i64::from(days));
         let mut pruned = 0;
         loop {
-            let ids: Vec<Ulid> = unscoped(
+            let ids: Vec<Ulid> = unscoped(|| {
                 GameServer::query()
                     .filter(GameServer::ended_at.lt(before))
                     .limit(AT_ONCE)
-                    .pluck(GameServer::id),
-            )
+                    .pluck(GameServer::id)
+            })
             .await?;
             if ids.is_empty() {
                 break;
             }
-            pruned += unscoped(db::transaction_with_attempts(ATTEMPTS, async |_| {
-                db::table("game_server_labels")
-                    .filter(col("server_id").is_in(ids.clone()))
-                    .delete()
-                    .await?;
-                GameServer::query()
-                    .filter(GameServer::id.is_in(ids.clone()))
-                    .delete()
-                    .await
-            }))
+            pruned += unscoped(|| {
+                db::transaction_with_attempts(ATTEMPTS, async |_| {
+                    db::table("game_server_labels")
+                        .filter(col("server_id").is_in(ids.clone()))
+                        .delete()
+                        .await?;
+                    GameServer::query()
+                        .filter(GameServer::id.is_in(ids.clone()))
+                        .delete()
+                        .await
+                })
+            })
             .await?;
         }
         let mut events = 0;

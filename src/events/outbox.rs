@@ -13,6 +13,7 @@ use laravel::time::{SignedDuration, Timestamp, ToSpan};
 use serde::Serialize;
 use serde::de::DeserializeOwned;
 
+use crate::integrations::organization::central;
 use crate::{GameMatch, MatchAbandoned, MatchCompleted};
 
 const OUTBOX: &str = "game_server_outbox";
@@ -61,45 +62,51 @@ pub(crate) async fn record<E: Outgoing>(event: &E) -> laravel::Result<()> {
 
 /// Publish the events of the matches `ids` now, after the commit that wrote them, unless another
 /// publisher has them. A listener's failure is reported and kept on its row, which the tick
-/// publishes again after the lease.
+/// publishes again after the lease. The outbox is central whatever organization is current.
 pub(crate) async fn publish_now(ids: &[Ulid]) -> laravel::Result<()> {
     if ids.is_empty() {
         return Ok(());
     }
-    let rows = waiting(laravel::now().timestamp())
-        .filter(col("match_id").is_in(ids.to_vec()))
-        .get()
-        .await?;
-    for row in rows {
-        deliver(row).await?;
-    }
-    Ok(())
+    central(|| async {
+        let rows = waiting(laravel::now().timestamp())
+            .filter(col("match_id").is_in(ids.to_vec()))
+            .get()
+            .await?;
+        for row in rows {
+            deliver(row).await?;
+        }
+        Ok(())
+    })
+    .await
 }
 
 /// Publish every event that's waiting, oldest first: how many were. Safe on every app server at
 /// once, as each row is claimed by one conditional update.
 pub(crate) async fn publish() -> laravel::Result<u64> {
-    let mut published = 0;
-    loop {
-        let rows: Vec<Row> = waiting(laravel::now().timestamp())
-            .limit(AT_ONCE)
-            .get()
-            .await?;
-        if rows.is_empty() {
-            return Ok(published);
-        }
-        let mut claimed_any = false;
-        for row in rows {
-            match deliver(row).await? {
-                Delivered::Taken => {}
-                Delivered::Published => (claimed_any, published) = (true, published + 1),
-                Delivered::Failed => claimed_any = true,
+    central(|| async {
+        let mut published = 0;
+        loop {
+            let rows: Vec<Row> = waiting(laravel::now().timestamp())
+                .limit(AT_ONCE)
+                .get()
+                .await?;
+            if rows.is_empty() {
+                return Ok(published);
+            }
+            let mut claimed_any = false;
+            for row in rows {
+                match deliver(row).await? {
+                    Delivered::Taken => {}
+                    Delivered::Published => (claimed_any, published) = (true, published + 1),
+                    Delivered::Failed => claimed_any = true,
+                }
+            }
+            if !claimed_any {
+                return Ok(published);
             }
         }
-        if !claimed_any {
-            return Ok(published);
-        }
-    }
+    })
+    .await
 }
 
 /// The tick that publishes what's left, every second in each of the app's long-lived processes.

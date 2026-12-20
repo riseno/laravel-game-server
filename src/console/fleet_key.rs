@@ -87,15 +87,15 @@ async fn run(command: FleetKeyCommand, console: &mut Console) -> laravel::Result
         return Ok(());
     };
     let organization_id = current_organization("game-server:fleet-key --revoke")?;
-    let key = unscoped(
+    let key = unscoped(|| {
         FleetKey::query()
             .filter(
                 FleetKey::id.eq(id)
                     & FleetKey::fleet.eq(fleet)
                     & FleetKey::organization_id.eq(organization_id),
             )
-            .first(),
-    )
+            .first()
+    })
     .await?;
     let Some(mut key) = key else {
         return Err(laravel::Error::msg(format!(
@@ -151,24 +151,24 @@ async fn run(command: FleetKeyCommand, console: &mut Console) -> laravel::Result
 /// Print the fleet's keys in the current organization, oldest first, with their live servers.
 async fn list(fleet: &str, as_json: bool, console: &mut Console) -> laravel::Result<()> {
     let organization_id = current_organization("game-server:fleet-key --list")?;
-    let keys = unscoped(
+    let keys = unscoped(|| {
         FleetKey::query()
             .filter(FleetKey::fleet.eq(fleet) & FleetKey::organization_id.eq(organization_id))
             .order_by(FleetKey::created_at.asc())
             .order_by(FleetKey::id.asc())
-            .get(),
-    )
+            .get()
+    })
     .await?;
     let mut rows = Vec::with_capacity(keys.len());
     for key in &keys {
-        let live = unscoped(
+        let live = unscoped(|| {
             GameServer::query()
                 .filter(
                     GameServer::fleet_key_id.eq(key.id)
                         & GameServer::state.is_in(ServerState::LIVE),
                 )
-                .count(),
-        )
+                .count()
+        })
         .await?;
         rows.push((key, live));
     }
