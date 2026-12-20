@@ -2,6 +2,14 @@
 
 use std::collections::BTreeMap;
 
+use reqwest::Url;
+
+use crate::Error;
+use crate::protocol::RegisterRequest;
+
+/// The most ports a server can have, as the app takes them.
+const MOST_PORTS: usize = 16;
+
 /// A server's registration: the app's API, the fleet key, and where players connect. `address`
 /// and one port at least are required; the capacity is 1 unless it's set.
 ///
@@ -17,7 +25,6 @@ use std::collections::BTreeMap;
 #[must_use]
 pub struct Registration {
     pub(crate) api_url: String,
-    #[expect(dead_code, reason = "step 4 sends it")]
     pub(crate) fleet_key: String,
     pub(crate) address: Option<String>,
     pub(crate) ports: BTreeMap<String, u16>,
@@ -83,6 +90,70 @@ impl Registration {
     pub const fn capacity(mut self, capacity: u32) -> Self {
         self.capacity = capacity;
         self
+    }
+}
+
+impl Registration {
+    /// The app's API URL and the body to send, or what to fix first: the checks the app makes on
+    /// the address, the ports and the capacity, made here before anything is sent. The app checks
+    /// the labels, as only it knows the fleet's.
+    pub(crate) fn check(&self) -> Result<(Url, RegisterRequest), Error> {
+        let invalid = |message: String| Err(Error::Invalid(message));
+        let api_url = Url::parse(&self.api_url)
+            .ok()
+            .filter(|url| matches!(url.scheme(), "http" | "https"));
+        let Some(api_url) = api_url else {
+            return invalid(format!(
+                "Registration::new({:?}, ..) takes the app's URL and GAME_SERVER_PATH, such as https://app.example.com/game",
+                self.api_url
+            ));
+        };
+        let Some(address) = &self.address else {
+            return invalid(
+                "Registration::address(..) is required: give the host name or IP address players connect to, such as 203.0.113.7".into(),
+            );
+        };
+        if address.is_empty()
+            || address.len() > 253
+            || address.contains(|c: char| c.is_whitespace() || c.is_control())
+        {
+            return invalid(format!(
+                "Registration::address({address:?}) isn't a host name or an IP address: give the one players connect to, such as 203.0.113.7"
+            ));
+        }
+        if self.ports.is_empty() || self.ports.len() > MOST_PORTS {
+            return invalid(format!(
+                "The registration has {} ports: give 1 to {MOST_PORTS} with Registration::port(..), such as .port(\"game\", 7777)",
+                self.ports.len()
+            ));
+        }
+        for (name, port) in &self.ports {
+            let named = !name.is_empty()
+                && name.len() <= 32
+                && name
+                    .bytes()
+                    .all(|byte| byte.is_ascii_lowercase() || byte.is_ascii_digit() || byte == b'-');
+            if !named || *port == 0 {
+                return invalid(format!(
+                    "Registration::port({name:?}, {port}) can't be registered: give a name of 1 to 32 of a-z, 0-9 and -, and a port of 1 to 65535"
+                ));
+            }
+        }
+        if !(1..=100).contains(&self.capacity) {
+            return invalid(format!(
+                "Registration::capacity({}) is out of range: give 1 to 100 matches at once",
+                self.capacity
+            ));
+        }
+        Ok((
+            api_url,
+            RegisterRequest {
+                address: address.clone(),
+                ports: self.ports.clone(),
+                capacity: self.capacity,
+                labels: self.labels.clone(),
+            },
+        ))
     }
 }
 

@@ -20,6 +20,8 @@ hmac = "0.13"
 # The app's API over HTTPS. rustls with ring, as laravel-rust's own client: no C toolchain needed.
 reqwest = { version = "0.13", default-features = false, features = ["json", "rustls-no-provider"] }
 rustls = { version = "0.23", default-features = false, features = ["ring", "std"] }
+# The platform's roots for the app's certificate, as reqwest's own default; already in its tree.
+rustls-platform-verifier = "0.7"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 sha2 = "0.11"

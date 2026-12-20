@@ -1,9 +1,65 @@
 //! `game-server:prune`, daily with `on_one_runner()`: servers that ended more than
-//! `GAME_SERVER_PRUNE_AFTER_DAYS` ago, and their labels, are deleted. Step 3 builds it.
+//! `GAME_SERVER_PRUNE_AFTER_DAYS` ago, and their labels, are deleted. Matches and results stay.
 
+use laravel::console::{Console, clap};
 use laravel::container::Registrar;
+use laravel::db::{self, col};
+use laravel::str::Ulid;
+use laravel::time::SignedDuration;
 
-/// The command and its schedule.
+use crate::integrations::organization::unscoped;
+use crate::models::lifecycle::ATTEMPTS;
+use crate::{GameServer, GameServerConfig};
+
+/// How many servers one statement deletes.
+const AT_ONCE: u64 = 1_000;
+
+/// Delete the servers that ended more than GAME_SERVER_PRUNE_AFTER_DAYS ago, and their labels.
+#[derive(clap::Parser)]
+#[command(name = "game-server:prune")]
+pub(crate) struct PruneCommand;
+
+#[laravel::console::command]
+impl PruneCommand {
+    async fn handle(self, console: &mut Console) -> laravel::Result<()> {
+        let days = GameServerConfig::current().prune_after_days;
+        let before = laravel::now().timestamp() - SignedDuration::from_hours(24 * i64::from(days));
+        let mut pruned = 0;
+        loop {
+            let ids: Vec<Ulid> = unscoped(
+                GameServer::query()
+                    .filter(GameServer::ended_at.lt(before))
+                    .limit(AT_ONCE)
+                    .pluck(GameServer::id),
+            )
+            .await?;
+            if ids.is_empty() {
+                break;
+            }
+            pruned += unscoped(db::transaction_with_attempts(ATTEMPTS, async |_| {
+                db::table("game_server_labels")
+                    .filter(col("server_id").is_in(ids.clone()))
+                    .delete()
+                    .await?;
+                GameServer::query()
+                    .filter(GameServer::id.is_in(ids.clone()))
+                    .delete()
+                    .await
+            }))
+            .await?;
+        }
+        console.info(format!(
+            "Pruned {pruned} servers that ended more than {days} days ago."
+        ));
+        Ok(())
+    }
+}
+
+/// The command, and its schedule.
 pub(crate) fn register(app: &mut Registrar) {
-    let _ = app;
+    app.commands().add::<PruneCommand>();
+    app.schedule()
+        .command("game-server:prune")
+        .daily()
+        .on_one_runner();
 }
