@@ -1,6 +1,6 @@
 [package]
 name = "laravel-game-server"
-version = "0.1.1"
+version = "0.2.0"
 edition = "2024"
 rust-version = "1.99"
 description = "Dedicated match servers for Laravel Rust: fleets defined in code, servers that register with a fleet key and send heartbeats, allocation that never gives one slot to two matches on any number of app servers, signed join tokens, a sweeper for servers that stop beating, and match results with a MatchCompleted event."
@@ -26,11 +26,11 @@ default = []
 organization = ["dep:laravel-organization"]
 
 [dependencies]
-laravel = { package = "laravel-rust", version = "=0.4.0", default-features = false, features = ["database"] }
+laravel = { package = "laravel-rust", version = "=0.5.0", default-features = false, features = ["database"] }
 # The HTTP API's types and the join tokens, shared with the match servers so the two can't drift.
 # Its HTTP isn't used here, so its TLS is on ring, which laravel-rust builds already.
 laravel-game-server-client = { path = "client", version = "=0.1.1", default-features = false, features = ["ring"] }
-laravel-organization = { version = "0.3", optional = true }
+laravel-organization = { version = "0.5", optional = true }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 # Already in laravel-rust's tree, which doesn't export them: fleet keys and server tokens are kept
@@ -41,5 +41,5 @@ thiserror = "2"
 tracing = "0.1"
 
 [dev-dependencies]
-laravel = { package = "laravel-rust", version = "=0.4.0", default-features = false, features = ["database-sqlite"] }
+laravel = { package = "laravel-rust", version = "=0.5.0", default-features = false, features = ["database-sqlite"] }
 tokio = { version = "1", features = ["macros", "rt-multi-thread"] }

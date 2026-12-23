@@ -1,5 +1,23 @@
 # Changelog
 
+## 0.2.0
+
+Released on 2026-12-23. Supports Laravel Rust 0.5.0. laravel-game-server 0.1.x stays on Laravel
+Rust 0.4. The HTTP API, the tables and the client crate (`laravel-game-server-client` 0.1.1, which
+has no framework dependency) don't change.
+
+### laravel-game-server
+
+- **Laravel Rust `=0.5.0`**, and laravel-organization `0.5` for the `organization` feature (it was
+  `0.3`, so an app on organization 0.4 or 0.5 no longer builds a second `Organization` type). No
+  public API change was forced.
+- Laravel Rust 0.5.0 runs a write outside a transaction a second time after a dropped connection.
+  Every write of fleets, servers, matches and results is in a transaction or is one conditional
+  statement, so the outbox is the one place to look: a publisher's claim (`attempts + 1` and the
+  lease) that committed before the drop makes its repeat find the row taken, so the event goes out
+  on the next tick after the lease, and `attempts` can count one extra. Marking a row published,
+  or keeping its error, gives the same row when repeated.
+
 ## 0.1.1
 
 Released on 2026-12-20. What laravel-matchmaking's whole-stack test and the packages.atomesh.io
