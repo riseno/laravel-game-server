@@ -14,15 +14,15 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - name: Tag matches both crates' versions and a CHANGELOG entry
+      - name: Tag matches laravel-game-server's version and a CHANGELOG entry
         run: |
-          for crate in laravel-game-server-client laravel-game-server; do
-            version=$(cargo metadata --no-deps --format-version 1 | jq -r --arg crate "$crate" '.packages[] | select(.name == $crate) | .version')
-            if [ "$GITHUB_REF_NAME" != "v$version" ]; then
-              echo "::error::Tag $GITHUB_REF_NAME does not match $crate's Cargo.toml version v$version"
-              exit 1
-            fi
-          done
+          # The client has its own version, which a tag here doesn't name; publish below sends it
+          # only when crates.io lacks the version laravel-game-server depends on.
+          version=$(cargo metadata --no-deps --format-version 1 | jq -r '.packages[] | select(.name == "laravel-game-server") | .version')
+          if [ "$GITHUB_REF_NAME" != "v$version" ]; then
+            echo "::error::Tag $GITHUB_REF_NAME does not match laravel-game-server's Cargo.toml version v$version"
+            exit 1
+          fi
           if ! grep -qx "## ${GITHUB_REF_NAME#v}" CHANGELOG.md; then
             echo "::error::CHANGELOG.md has no '## ${GITHUB_REF_NAME#v}' entry"
             exit 1
