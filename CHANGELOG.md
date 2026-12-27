@@ -1,5 +1,17 @@
 # Changelog
 
+## 0.3.0
+
+Released on 2026-12-27. Supports Laravel Rust 0.7.0. laravel-game-server 0.2.x stays on Laravel
+Rust 0.5. The HTTP API, the tables and the client crate (`laravel-game-server-client` 0.1.1)
+don't change.
+
+### laravel-game-server
+
+- **Laravel Rust `=0.7.0`**, and laravel-organization `0.6` for the `organization` feature. No
+  public API change was forced.
+- Writes outside a transaction are as described under 0.2.0.
+
 ## 0.2.0
 
 Released on 2026-12-23. Supports Laravel Rust 0.5.0. laravel-game-server 0.1.x stays on Laravel
